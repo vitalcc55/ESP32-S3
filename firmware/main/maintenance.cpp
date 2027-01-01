@@ -1,4 +1,5 @@
 #include "maintenance.hpp"
+#include "network.hpp"
 #include "esp_app_desc.h"
 #include "esp_app_format.h"
 #include "esp_flash.h"
@@ -38,6 +39,7 @@ struct Identity { char magic[8]; Digest key; } identity{};
 enum class Mode { idle, dialogue, updating };
 std::atomic<Mode> mode{Mode::idle};
 std::atomic_uint ready_audio_ms{}, losses{};
+std::atomic_bool capture_terminated{};
 constexpr unsigned max_audio_gap_ms = 500;
 std::atomic_bool pending{};
 const esp_partition_t* running{};
@@ -46,7 +48,7 @@ esp_timer_handle_t deadline{};
 unsigned millis() { return unsigned(esp_timer_get_time() / 1000); }
 bool healthy() {
     const unsigned ready = ready_audio_ms.load();
-    return ready && millis() - ready <= max_audio_gap_ms;
+    return ready && millis() - ready <= max_audio_gap_ms && !capture_terminated.load();
 }
 
 bool retry_tls(ssize_t result) {
@@ -192,15 +194,22 @@ void serve(esp_tls_t* tls) {
     const auto* target = esp_ota_get_next_update_partition(nullptr);
     Mode idle = Mode::idle;
     if (!target || target->address == running->address || len < 4096 || len > target->size ||
-        state(running) != ESP_OTA_IMG_VALID || pending.load() || !healthy() ||
+        state(running) != ESP_OTA_IMG_VALID || pending.load() ||
         !mode.compare_exchange_strong(idle, Mode::updating)) {
         reply(tls, "BUSY_OR_INVALID\n");
         return;
     }
-    esp_wifi_set_ps(WIFI_PS_NONE);
+    // Reserve the mode first. A known capture stop must also reject the
+    // admission if it occurred between validation and reservation.
+    if (!healthy()) {
+        mode = Mode::idle;
+        reply(tls, "BUSY_OR_INVALID\n");
+        return;
+    }
+    set_wifi_power_save(false);
     event(tag, "upload start slot=%s bytes=%u", target->label, unsigned(len));
     if (!install(tls, target, len, digest)) {
-        esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+        set_wifi_power_save(true);
         event(tag, "upload rejected");
         mode = Mode::idle;
         reply(tls, "REJECTED\n");
@@ -309,12 +318,20 @@ void heartbeat(unsigned drops) {
     ready_audio_ms.store(clean_frames >= 96 ? now : 0);
 }
 
+void audio_stopped() {
+    // Neither a recent heartbeat nor a late one can undo this terminal fault.
+    capture_terminated = true;
+}
+
 bool enter_dialogue() {
     Mode idle = Mode::idle;
     return mode.compare_exchange_strong(idle, Mode::dialogue);
 }
 
-void leave_dialogue() { mode = Mode::idle; }
+void leave_dialogue() {
+    Mode dialogue = Mode::dialogue;
+    mode.compare_exchange_strong(dialogue, Mode::idle);
+}
 
 void event(const char* source, const char* format, ...) {
     auto* buffer = journal.load();

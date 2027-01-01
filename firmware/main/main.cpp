@@ -1,4 +1,7 @@
 #include "board.hpp"
+#include "network.hpp"
+#include "voice.hpp"
+#include "volume.hpp"
 #include "maintenance.hpp"
 #include "measurements.hpp"
 #include "driver/gpio.h"
@@ -125,7 +128,21 @@ void run() {
     ESP_ERROR_CHECK(gpio_set_pull_mode(GPIO_NUM_0, GPIO_PULLUP_ONLY));
     uint8_t startup = 0xff;
     if (bus_result == ESP_OK && read_port(input_port, startup) == ESP_OK && (startup & 8)) {
-        if (audio_present && leds && listen(bus) == ESP_OK) return;
+        const bool voice_ready = audio_present && leds && initialize_voice_frontend() == ESP_OK;
+        const char* realtime_key = nullptr;
+#ifndef SPEAKER_WAKE_TEST
+        SpeakerSettings settings{};
+        load_volume();
+        auto lan = read_settings(settings);
+        if (lan == ESP_OK) lan = start_network(settings.wifi);
+        if (lan == ESP_OK) {
+            const auto service = maintenance::start();
+            if (service != ESP_OK) ESP_LOGW(tag, "maintenance unavailable: %s", esp_err_to_name(service));
+            if (settings.realtime_key[0]) realtime_key = settings.realtime_key;
+        }
+        if (!realtime_key) ESP_LOGW(tag, "local mode; check provisioning or network setup");
+#endif
+        if (voice_ready && listen(bus, realtime_key) == ESP_OK) return;
         ESP_LOGE(tag, "voice stopped; reset with KEY3 held for diagnostics");
         if (leds) ESP_ERROR_CHECK_WITHOUT_ABORT(show(0x100000));
         return;

@@ -1,19 +1,34 @@
 #pragma once
-#include <algorithm>
+#include <optional>
 #include <string_view>
 
 namespace diag {
-// Half steps avoid accumulating rounding errors at the endpoints.
-constexpr int next_volume(int current, std::string_view action) {
-    if (action == "get") return current;
-    if (action == "louder") return std::min(current + 1, 20);
-    if (action == "quieter") return std::max(current - 1, 2);
-    if (action == "10") return 20;
-    if (action.size() == 1 && action[0] >= '1' && action[0] <= '9') return 2 * (action[0] - '0');
-    return -1;
+struct VolumeAction {
+    enum class Kind { set, louder, quieter, get };
+    Kind kind{Kind::get};
+    int level{}; // Absolute level 1–10, only for set.
+    friend constexpr bool operator==(const VolumeAction&, const VolumeAction&) = default;
+};
+
+// Advertised choices, parser and diagnostic spelling use the same contract.
+struct VolumeChoice { const char* text; VolumeAction action; };
+inline constexpr VolumeChoice volume_choices[]{
+    {"1", {VolumeAction::Kind::set, 1}}, {"2", {VolumeAction::Kind::set, 2}},
+    {"3", {VolumeAction::Kind::set, 3}}, {"4", {VolumeAction::Kind::set, 4}},
+    {"5", {VolumeAction::Kind::set, 5}}, {"6", {VolumeAction::Kind::set, 6}},
+    {"7", {VolumeAction::Kind::set, 7}}, {"8", {VolumeAction::Kind::set, 8}},
+    {"9", {VolumeAction::Kind::set, 9}}, {"10", {VolumeAction::Kind::set, 10}},
+    {"louder", {VolumeAction::Kind::louder}}, {"quieter", {VolumeAction::Kind::quieter}},
+    {"get", {VolumeAction::Kind::get}}
+};
+
+constexpr std::optional<VolumeAction> parse_volume_action(std::string_view text) {
+    for (const auto& choice : volume_choices)
+        if (choice.text == text) return choice.action;
+    return std::nullopt;
 }
 
 void load_volume();
-int apply_volume(std::string_view action);
+int apply_volume(VolumeAction action);
 float gain_db();
 }

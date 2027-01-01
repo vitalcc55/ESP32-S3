@@ -1,15 +1,12 @@
 #pragma once
 
+#include "audio_frame.hpp"
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <span>
 
 namespace diag {
-constexpr unsigned sample_rate = 16000;
-constexpr unsigned block_frames = 160;
-using Frame = std::array<int16_t, 4>;
-
 struct Level {
     uint64_t energy{};
     unsigned peak{};

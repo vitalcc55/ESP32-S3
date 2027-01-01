@@ -2,7 +2,7 @@
 import argparse
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 import hashlib
 import json
 from pathlib import Path
@@ -79,24 +79,28 @@ def line(stream: BinaryIO) -> str:
 
 
 @dataclass(frozen=True)
-class Status:
-    version: str
+class UpdateStatus:
     slot: str
     state: int
-    other_state: int
     image: str
     boot: int
-    uptime_ms: int
-    reset: int
     audio_ready: bool
     mode: str
-    drops: int
-    rssi: int
-    internal: int
-    min_internal: int
-    largest: int
-    psram: int
-    stack: int
+
+    @classmethod
+    def from_report(cls, report: dict) -> "UpdateStatus":
+        evidence = {}
+        for field in fields(cls):
+            value = report.get(field.name)
+            if type(value) is not field.type:  # JSON booleans are not integer evidence.
+                raise ValueError(f"Missing or invalid OTA status field: {field.name}")
+            evidence[field.name] = value
+        status = cls(**evidence)
+        if status.slot not in ("ota_0", "ota_1"):
+            raise ValueError("Unexpected OTA slot")
+        if len(status.image) != 64 or any(c not in "0123456789abcdef" for c in status.image):
+            raise ValueError("Invalid OTA image identifier")
+        return status
 
 
 class Speaker:
@@ -119,9 +123,12 @@ class Speaker:
                 self.address = None
             raise
 
-    def status(self) -> Status:
+    def status(self) -> dict:
         with self.connect(b"S") as (_, stream):
-            return Status(**json.loads(line(stream)))
+            report = json.loads(line(stream))
+            if not isinstance(report, dict):
+                raise ValueError("Expected a speaker status object")
+            return report
 
     def logs(self, follow: bool) -> None:
         boot, cursor = None, 0
@@ -159,7 +166,7 @@ class Speaker:
                 and app[23] == 1 and app[80:112].rstrip(b"\0") == b"speaker_diagnostics"
                 and SERVICE in app and hashlib.sha256(app[:-32]).digest() == digest):
             raise ValueError("Expected a complete OTA-capable ESP32-S3 speaker app")
-        old = self.status()
+        old = UpdateStatus.from_report(self.status())
         if old.state != VALID or old.mode != "idle" or not old.audio_ready:
             raise RuntimeError("Speaker is busy or unhealthy")
         target = {"ota_0": "ota_1", "ota_1": "ota_0"}[old.slot]
@@ -182,30 +189,35 @@ class Speaker:
         while time.monotonic() < deadline:
             time.sleep(2)
             try:
-                current = self.status()
+                report = self.status()
+                current = UpdateStatus.from_report(report)
                 if current.boot == old.boot:
                     continue
                 if current.slot == old.slot:
                     if (test_rollback and seen_trial and current.image == old.image and
-                            current.state == VALID and current.other_state == ABORTED):
+                            current.state == VALID and type(report.get("other_state")) is int and
+                            report["other_state"] == ABORTED):
                         if not current.audio_ready:
                             continue
-                        print("Rollback verified", current)
+                        print("Rollback verified", report)
                         return
                     raise RuntimeError("New app did not stay active")
                 if current.slot != target or current.image != digest.hex():
                     raise RuntimeError("Unexpected running image")
                 if current.state == PENDING:
                     if not seen_trial:
-                        print("PENDING_VERIFY", current, flush=True)
+                        print("PENDING_VERIFY", report, flush=True)
                     seen_trial = True
-                    if test_rollback or not current.audio_ready:
+                    if test_rollback or not current.audio_ready or time.monotonic() >= deadline:
                         continue
                     with self.connect(b"C" + digest) as (_, stream):
-                        if line(stream) != "OK":
+                        result = line(stream)
+                        if result == "NOT_READY":
+                            continue  # Recheck the trial and health before retrying confirmation.
+                        if result != "OK":
                             raise RuntimeError("Trial confirmation refused")
                 elif current.state == VALID and not test_rollback and seen_trial and current.audio_ready:
-                    print("Update verified", current)
+                    print("Update verified", report)
                     return
             except OSError:
                 continue
@@ -225,7 +237,7 @@ def main() -> None:
     args = parser.parse_args()
     speaker = Speaker(args.host)
     if args.action == "status":
-        print(json.dumps(vars(speaker.status()), indent=2))
+        print(json.dumps(speaker.status(), indent=2))
     elif args.action == "logs":
         speaker.logs(args.follow)
     else:

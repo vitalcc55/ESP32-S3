@@ -1,5 +1,4 @@
 #include "board.hpp"
-#include "realtime.hpp"
 #include <algorithm>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -10,6 +9,8 @@
 #include "esp_check.h"
 #include "esp_rom_crc.h"
 #include <atomic>
+#include <memory>
+#include <new>
 
 namespace diag {
 namespace {
@@ -17,12 +18,12 @@ constexpr char tag[] = "audio";
 i2s_chan_handle_t tx{}, rx{};
 const audio_codec_if_t *adc{}, *dac{};
 bool ready{};
-constexpr size_t dma_frames = 320;
 constexpr unsigned dma_depth = 6;
 std::atomic_uint tx_eof{};
 std::atomic_bool silenced{};
 std::atomic_uint confirmed_frames{};
 SemaphoreHandle_t pa_lock{};
+bool amplifier_may_be_on{}; // Protected by pa_lock; failed writes leave its state uncertain.
 struct WriteReceipt { unsigned sequence, frames, checksum; };
 std::array<std::atomic_uint, 32> checksums{};
 unsigned matched{};
@@ -151,24 +152,33 @@ esp_err_t configure_codecs(bool with_tone) {
 
 esp_err_t measure(bool with_tone) {
     ESP_RETURN_ON_ERROR(configure_codecs(with_tone), tag, "codec setup");
-    std::array<Frame, block_frames> in{};
-    std::array<int32_t, block_frames * 2> out{};
+    struct ProbeBuffers {
+        DmaBlock in{};
+        std::array<int32_t, dma_frames * 2> out{};
+    };
+    // Keep both whole descriptors off the main task's stack during diagnostics.
+    const std::unique_ptr<ProbeBuffers> buffers(new (std::nothrow) ProbeBuffers);
+    if (!buffers) return ESP_ERR_NO_MEM;
+    auto& [in, out] = *buffers;
     static_assert(sizeof(in) == sizeof(out));
     Levels levels;
-    constexpr int settle = 20;
-    const int blocks = with_tone ? 60 : 300;
+    constexpr int block_ms = dma_frames * 1000 / sample_rate;
+    constexpr int settle = 200 / block_ms;
+    // Round PA lead time up to a full DMA block.
+    constexpr int pa_lead = (50 + block_ms - 1) / block_ms;
+    const int blocks = (with_tone ? 600 : 3000) / block_ms;
     for (int block = -settle; block < blocks; ++block) {
         if (with_tone) {
-            if (block == -5) ESP_RETURN_ON_ERROR(amplifier(true), tag, "PA on");
+            if (block == -pa_lead) ESP_RETURN_ON_ERROR(amplifier(true), tag, "PA on");
             if (block == 0) {
-                for (unsigned i = 0; i < block_frames; ++i) out[i*2] = out[i*2+1] = tone(i);
+                for (unsigned i = 0; i < dma_frames; ++i) out[i*2] = out[i*2+1] = tone(i);
             }
-            if (block == 40) out.fill(0);
+            if (block == 400 / block_ms) out.fill(0);
             size_t written{};
             ESP_RETURN_ON_ERROR(i2s_channel_write(tx, out.data(), sizeof(out), &written, 150), tag, "TX");
             if (written != sizeof(out)) return ESP_ERR_INVALID_SIZE;
         }
-        ESP_RETURN_ON_ERROR(read_frames(in), tag, "RX");
+        ESP_RETURN_ON_ERROR(read_dma_block(in), tag, "RX");
         if (block >= 0) levels.observe(in);
     }
     for (unsigned i = 0; i < levels.slots.size(); ++i) {
@@ -179,35 +189,49 @@ esp_err_t measure(bool with_tone) {
 }
 } // namespace
 
-esp_err_t begin_playback(float gain_db) {
+esp_err_t begin_playback(float gain_db, bool (*permit)()) {
     if (output_fault.load()) return ESP_ERR_INVALID_STATE;
     head = tail = written_frames = 0;
     confirmed_frames = 0;
     matched = tx_eof.load();
     tracking = true;
-    silenced = false;
     ESP_RETURN_ON_ERROR(configure_output(gain_db), tag, "speaker");
     xSemaphoreTake(pa_lock, portMAX_DELAY);
-    auto result = amplifier(true);
+    auto result = ESP_ERR_INVALID_STATE;
+    if (!output_fault.load() && permit()) {
+        silenced = false;
+        amplifier_may_be_on = true;
+        result = amplifier(true);
+    }
     xSemaphoreGive(pa_lock);
     return result;
 }
 
 unsigned playback_position_ms() { return confirmed_frames.load() / (sample_rate / 1000); }
 
-esp_err_t silence_playback() {
-    silenced = true;
+PlaybackMute silence_playback(bool (*admit)()) {
     xSemaphoreTake(pa_lock, portMAX_DELAY);
-    const auto rc = amplifier(false);
-    if (rc != ESP_OK) {
-        output_fault = true;
-        dac->mute(dac, true);
+    auto result = PlaybackMute::rejected;
+    if (admit()) {
+        silenced = true;
+        result = PlaybackMute::already_silent;
+        if (amplifier_may_be_on) {
+            if (amplifier(false) == ESP_OK) {
+                amplifier_may_be_on = false;
+                result = PlaybackMute::amplifier_off;
+            } else {
+                output_fault = true;
+                dac->mute(dac, true);
+                result = PlaybackMute::failed;
+            }
+        }
     }
     xSemaphoreGive(pa_lock);
-    return rc;
+    return result;
 }
 
-esp_err_t write_playback(std::span<const int16_t> pcm) {
+esp_err_t write_playback(std::span<const int16_t> pcm, size_t& accepted) {
+    accepted = 0;
     auto result = ESP_OK;
     std::array<int32_t, dma_frames * 2> stereo{};
     while (result == ESP_OK && !pcm.empty() && !silenced.load()) {
@@ -219,7 +243,9 @@ esp_err_t write_playback(std::span<const int16_t> pcm) {
         size_t written{};
         const size_t bytes = sizeof(stereo);
         const auto checksum = esp_rom_crc32_le(0, reinterpret_cast<const uint8_t*>(stereo.data()), bytes);
+        if (silenced.load()) break;
         result = i2s_channel_write(tx, stereo.data(), bytes, &written, 250);
+        accepted += std::min(count, written / (2 * sizeof(int32_t)));
         if (written != bytes) result = ESP_FAIL;
         const unsigned after = tx_eof.load();
         if (result != ESP_OK || tail - head >= receipts.size()) tracking = false;
@@ -242,7 +268,10 @@ esp_err_t end_playback() {
     }
     const bool drained = tx_eof.load() - last > dma_depth;
     xSemaphoreTake(pa_lock, portMAX_DELAY);
-    const auto off = amplifier(false);
+    // The final EOF may make the last receipt eligible only after the loop exits.
+    if (drained) retire_writes();
+    const auto off = amplifier_may_be_on ? amplifier(false) : ESP_OK;
+    if (off == ESP_OK) amplifier_may_be_on = false;
     const auto muted = dac->enable(dac, false);
     xSemaphoreGive(pa_lock);
     if (!drained || off != ESP_OK || muted != ESP_OK) output_fault = true;
@@ -270,10 +299,12 @@ void stop_capture() {
     ESP_ERROR_CHECK_WITHOUT_ABORT(i2s_channel_disable(tx));
 }
 
-esp_err_t read_frames(std::span<Frame> frames) {
+esp_err_t read_dma_block(DmaBlock& block) {
+    // IDF may discard an unread descriptor tail when its RX queue is nearly full.
+    // Consume every descriptor completely; callers assemble their own DSP chunks.
     size_t received{};
-    ESP_RETURN_ON_ERROR(i2s_channel_read(rx, frames.data(), frames.size_bytes(), &received, 150), tag, "RX");
-    return received == frames.size_bytes() ? ESP_OK : ESP_ERR_INVALID_SIZE;
+    ESP_RETURN_ON_ERROR(i2s_channel_read(rx, block.data(), sizeof(block), &received, 150), tag, "RX");
+    return received == sizeof(block) ? ESP_OK : ESP_ERR_INVALID_SIZE;
 }
 
 unsigned dropped_blocks() { return overruns.load(std::memory_order_relaxed); }

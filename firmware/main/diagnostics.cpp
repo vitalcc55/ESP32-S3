@@ -89,9 +89,11 @@ void mark(const char* stage) {
     TURN_LOG("id=%u t=%u stage=%s", d.id, d.elapsed(), stage);
 }
 
-void interruption(bool off, unsigned mute_us) {
+void interruption(Mute result, unsigned mute_us) {
     auto& d = current();
-    TURN_LOG("id=%u t=%u stage=mute pa_off=%d mute_us=%u", d.id, d.elapsed(), off, mute_us);
+    const char* outcome = result == Mute::already_silent ? "already_silent" :
+                          result == Mute::amplifier_off ? "amplifier_off" : "failed";
+    TURN_LOG("id=%u t=%u stage=mute mute=%s mute_us=%u", d.id, d.elapsed(), outcome, mute_us);
 }
 
 void truncation(unsigned cut_ms, unsigned received_ms, bool cancel) {
@@ -145,9 +147,9 @@ void finish(unsigned output_samples, unsigned max_gap_ms) {
     auto& d = current();
     const auto error = d.fault.load();
     const auto after_end = [&d](unsigned t) { return t && d.end_ms ? int(t) - int(d.end_ms) : -1; };
-    TURN_LOG("id=%u t=%u stage=end result=%s hint=%s action=%s first_ms=%d play_ms=%d audio_ms=%u max_write_gap_ms=%u min_ram=%zu",
+    TURN_LOG("id=%u t=%u stage=end result=%s hint=%s action=%s first_ms=%d play_ms=%d output_pcm_ms=%u max_write_gap_ms=%u min_ram=%zu",
              d.id, d.elapsed(), error == Fault::none ? "ok" : names[unsigned(error)], d.heard, d.selected,
-             after_end(d.first_ms), after_end(d.playback_ms), output_samples/16, max_gap_ms,
+             after_end(d.first_ms), after_end(d.playback_ms), output_samples/(sample_rate/1000), max_gap_ms,
              heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 }
 }
