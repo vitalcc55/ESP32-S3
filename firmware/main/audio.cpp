@@ -22,6 +22,7 @@ std::atomic_uint tx_eof{};
 std::atomic_bool silenced{};
 std::atomic_uint confirmed_frames{};
 SemaphoreHandle_t pa_lock{};
+bool amplifier_may_be_on{}; // Protected by pa_lock; failed writes leave its state uncertain.
 struct WriteReceipt { unsigned sequence, frames, checksum; };
 std::array<std::atomic_uint, 32> checksums{};
 unsigned matched{};
@@ -178,35 +179,49 @@ esp_err_t measure(bool with_tone) {
 }
 } // namespace
 
-esp_err_t begin_playback(float gain_db) {
+esp_err_t begin_playback(float gain_db, bool (*permit)()) {
     if (output_fault.load()) return ESP_ERR_INVALID_STATE;
     head = tail = written_frames = 0;
     confirmed_frames = 0;
     matched = tx_eof.load();
     tracking = true;
-    silenced = false;
     ESP_RETURN_ON_ERROR(configure_output(gain_db), tag, "speaker");
     xSemaphoreTake(pa_lock, portMAX_DELAY);
-    auto result = amplifier(true);
+    auto result = ESP_ERR_INVALID_STATE;
+    if (!output_fault.load() && permit()) {
+        silenced = false;
+        amplifier_may_be_on = true;
+        result = amplifier(true);
+    }
     xSemaphoreGive(pa_lock);
     return result;
 }
 
 unsigned playback_position_ms() { return confirmed_frames.load() / (sample_rate / 1000); }
 
-esp_err_t silence_playback() {
-    silenced = true;
+PlaybackMute silence_playback(bool (*admit)()) {
     xSemaphoreTake(pa_lock, portMAX_DELAY);
-    const auto rc = amplifier(false);
-    if (rc != ESP_OK) {
-        output_fault = true;
-        dac->mute(dac, true);
+    auto result = PlaybackMute::rejected;
+    if (admit()) {
+        silenced = true;
+        result = PlaybackMute::already_silent;
+        if (amplifier_may_be_on) {
+            if (amplifier(false) == ESP_OK) {
+                amplifier_may_be_on = false;
+                result = PlaybackMute::amplifier_off;
+            } else {
+                output_fault = true;
+                dac->mute(dac, true);
+                result = PlaybackMute::failed;
+            }
+        }
     }
     xSemaphoreGive(pa_lock);
-    return rc;
+    return result;
 }
 
-esp_err_t write_playback(std::span<const int16_t> pcm) {
+esp_err_t write_playback(std::span<const int16_t> pcm, size_t& accepted) {
+    accepted = 0;
     auto result = ESP_OK;
     std::array<int32_t, dma_frames * 2> stereo{};
     while (result == ESP_OK && !pcm.empty() && !silenced.load()) {
@@ -218,7 +233,9 @@ esp_err_t write_playback(std::span<const int16_t> pcm) {
         size_t written{};
         const size_t bytes = sizeof(stereo);
         const auto checksum = esp_rom_crc32_le(0, reinterpret_cast<const uint8_t*>(stereo.data()), bytes);
+        if (silenced.load()) break;
         result = i2s_channel_write(tx, stereo.data(), bytes, &written, 250);
+        accepted += std::min(count, written / (2 * sizeof(int32_t)));
         if (written != bytes) result = ESP_FAIL;
         const unsigned after = tx_eof.load();
         if (result != ESP_OK || tail - head >= receipts.size()) tracking = false;
@@ -241,7 +258,8 @@ esp_err_t end_playback() {
     }
     const bool drained = tx_eof.load() - last > dma_depth;
     xSemaphoreTake(pa_lock, portMAX_DELAY);
-    const auto off = amplifier(false);
+    const auto off = amplifier_may_be_on ? amplifier(false) : ESP_OK;
+    if (off == ESP_OK) amplifier_may_be_on = false;
     const auto muted = dac->enable(dac, false);
     xSemaphoreGive(pa_lock);
     if (!drained || off != ESP_OK || muted != ESP_OK) output_fault = true;
