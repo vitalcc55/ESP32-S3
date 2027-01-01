@@ -364,7 +364,7 @@ esp_err_t run_capture(i2c_master_bus_handle_t bus, [[maybe_unused]] const char* 
     unsigned processed = 0;
     while (result == ESP_OK && !stopped.load()) {
         const auto* frame = api->fetch(pipeline);
-        if (!frame || frame->ret_value != ESP_OK || !frame->data || frame->data_size <= 0) break;
+        if (!frame || frame->ret_value != ESP_OK || !frame->data || frame->data_size <= 0 || stopped.load()) break;
         processed += frame->data_size / sizeof(int16_t);
 #ifdef SPEAKER_WAKE_TEST
         const auto now = esp_timer_get_time();
@@ -404,6 +404,7 @@ esp_err_t run_capture(i2c_master_bus_handle_t bus, [[maybe_unused]] const char* 
     }
     stopped = true;
 #ifndef SPEAKER_WAKE_TEST
+    maintenance::audio_stopped();
     turn.abort_capture();
     stop_dialogue();
 #endif

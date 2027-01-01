@@ -717,7 +717,6 @@ void run(void*) {
     for (;;) {
         if (xEventGroupGetBits(events) & input_stopped) {
             close_session(ws);
-            set_interactive_wifi(false);
             xEventGroupSetBits(events, worker_exited);
             vTaskDelete(nullptr);
             return;
@@ -759,8 +758,7 @@ void run(void*) {
         trace::mark(ws && ready_at <= wake_at ? "warm" : "cold");
         if (healthy(ws)) trace::mark("configured");
         const auto bits = xEventGroupWaitBits(events, progress | recorded | failure | input_stopped, pdFALSE, pdFALSE, portMAX_DELAY);
-        if (bits & input_stopped) continue;
-        if (!healthy(ws)) {
+        if (!(bits & input_stopped) && !healthy(ws)) {
             close_session(ws);
             if (!(bits & discarding) && (!(bits & recorded) || captured)) {
                 trace::mark("reconnect");
@@ -771,7 +769,10 @@ void run(void*) {
         }
         // Reconnect only before upload. A partially sent turn is never replayed.
         const auto pending = xEventGroupWaitBits(events, progress | recorded | input_stopped, pdFALSE, pdFALSE, portMAX_DELAY);
-        if (pending & input_stopped) continue;
+        if (pending & input_stopped) {
+            set_interactive_wifi(false);
+            continue;
+        }
         // Wake alone did not publish PCM. Keep socket state (including any
         // concurrent failure) and the original deadline, never a used session.
         if ((pending & recorded) && !(pending & (progress | discarding)) &&
@@ -885,10 +886,10 @@ esp_err_t start_dialogue(const char* realtime_key) {
     packet = static_cast<char*>(heap_caps_malloc(packet_size, MALLOC_CAP_SPIRAM));
     static StaticEventGroup_t signal_storage;
     events = xEventGroupCreateStatic(&signal_storage);
-    if (inputs[0] && inputs[1] && answer && converted && message && packet && events &&
-        xTaskCreate(run, "dialogue", 12288, nullptr, 3, &worker) == pdPASS) {
+    if (inputs[0] && inputs[1] && answer && converted && message && packet && events) {
         on_network_loss([] { xEventGroupSetBits(events, failure); });
-        return ESP_OK;
+        if (xTaskCreate(run, "dialogue", 12288, nullptr, 3, &worker) == pdPASS) return ESP_OK;
+        on_network_loss(nullptr);
     }
     release_dialogue_buffers();
     return ESP_ERR_NO_MEM;

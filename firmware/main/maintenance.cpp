@@ -309,6 +309,13 @@ void heartbeat(unsigned drops) {
     ready_audio_ms.store(clean_frames >= 96 ? now : 0);
 }
 
+void audio_stopped() {
+    // A fatal audio exit is known now; do not confirm a trial on its last heartbeat.
+    ready_audio_ms.store(0);
+    Mode dialogue = Mode::dialogue;
+    mode.compare_exchange_strong(dialogue, Mode::idle); // Never release an OTA writer's mode.
+}
+
 bool enter_dialogue() {
     Mode idle = Mode::idle;
     return mode.compare_exchange_strong(idle, Mode::dialogue);
