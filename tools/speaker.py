@@ -208,10 +208,13 @@ class Speaker:
                     if not seen_trial:
                         print("PENDING_VERIFY", report, flush=True)
                     seen_trial = True
-                    if test_rollback or not current.audio_ready:
+                    if test_rollback or not current.audio_ready or time.monotonic() >= deadline:
                         continue
                     with self.connect(b"C" + digest) as (_, stream):
-                        if line(stream) != "OK":
+                        result = line(stream)
+                        if result == "NOT_READY":
+                            continue  # Recheck the trial and health before retrying confirmation.
+                        if result != "OK":
                             raise RuntimeError("Trial confirmation refused")
                 elif current.state == VALID and not test_rollback and seen_trial and current.audio_ready:
                     print("Update verified", report)
