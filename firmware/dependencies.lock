@@ -6,7 +6,7 @@ dependencies:
       require: private
       version: '>=5.0'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 1.7.19~2
   espressif/dl_fft:
@@ -69,6 +69,17 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 3.0.0
+  espressif/esp_audio_effects:
+    component_hash: fee5de9f83ff3bae36b43b022c2aaadbd8127040876c35931fb70b4fb481ef1e
+    dependencies:
+    - name: espressif/gmf_fft
+      registry_url: https://components.espressif.com
+      require: private
+      version: ~1.1
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.4.6
   espressif/esp_codec_dev:
     component_hash: 4779f31a3ba3f9b38aee1afe6ccb9ba8f6108dc3a6e77d39d7d714e9a215371b
     dependencies:
@@ -98,14 +109,34 @@ dependencies:
     - esp32c61
     - esp32h4
     version: 1.0.2
+  espressif/esp_websocket_client:
+    component_hash: 5a1afd42ebf82269a50245fcc163c69e1b71b3c9d920836d8ddcc47cbadac398
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.9.0
+  espressif/gmf_fft:
+    component_hash: de42f5953b90989ca6588bacd69b0908c7265f4f1eaea8b1d3f163e705661bd4
+    dependencies: []
+    source:
+      registry_url: https://components.espressif.com
+      type: service
+    version: 1.1.0
   idf:
     source:
       type: idf
     version: 5.5.7
 direct_dependencies:
+- espressif/cjson
 - espressif/esp-sr
+- espressif/esp_audio_effects
 - espressif/esp_codec_dev
+- espressif/esp_websocket_client
 - idf
-manifest_hash: bab6f668d4244df036ad8199c7d4d2c6b67ea2080b517888fef2e9cccda86f89
+manifest_hash: 8fa0f43afc3ad929a7f45e81e096123ec4d7374fd81864f9e9b321a5fa110363
 target: esp32s3
 version: 2.0.0

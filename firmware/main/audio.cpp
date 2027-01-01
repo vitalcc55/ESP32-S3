@@ -1,4 +1,8 @@
 #include "board.hpp"
+#include "realtime.hpp"
+#include <algorithm>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "measurements.hpp"
 #include "driver/i2s_std.h"
 #include "esp_codec_dev_defaults.h"
@@ -11,6 +15,7 @@ constexpr char tag[] = "audio";
 i2s_chan_handle_t tx{}, rx{};
 const audio_codec_if_t *adc{}, *dac{};
 bool ready{};
+constexpr size_t dma_frames = 320;
 std::atomic_uint overruns{};
 
 bool IRAM_ATTR on_overflow(i2s_chan_handle_t, i2s_event_data_t*, void*) {
@@ -24,7 +29,7 @@ esp_err_t prepare(i2c_master_bus_handle_t bus) {
     if (ready) return ESP_OK;
     if (tx || rx) return ESP_ERR_INVALID_STATE; // Partial init requires a reset.
     i2s_chan_config_t pair = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
-    pair.dma_frame_num = 320;
+    pair.dma_frame_num = dma_frames;
     pair.auto_clear_after_cb = true;
     ESP_RETURN_ON_ERROR(i2s_new_channel(&pair, &tx, &rx), tag, "allocate I2S");
     i2s_std_config_t fmt{};
@@ -61,6 +66,16 @@ esp_err_t prepare(i2c_master_bus_handle_t bus) {
     return ESP_OK;
 }
 
+esp_err_t configure_output(int gain) {
+    esp_codec_dev_sample_info_t format{};
+    format.sample_rate = sample_rate;
+    format.channel = 2;
+    format.bits_per_sample = 32;
+    ESP_RETURN_ON_ERROR(dac->set_fs(dac, &format), tag, "DAC format");
+    ESP_RETURN_ON_ERROR(dac->enable(dac, true), tag, "DAC enable");
+    return dac->set_vol(dac, gain);
+}
+
 esp_err_t configure_codecs(bool with_tone) {
     esp_codec_dev_sample_info_t format{};
     format.sample_rate = sample_rate;
@@ -70,13 +85,7 @@ esp_err_t configure_codecs(bool with_tone) {
     ESP_RETURN_ON_ERROR(adc->enable(adc, true), tag, "ADC enable");
     ESP_RETURN_ON_ERROR(adc->set_mic_gain(adc, 24), tag, "ADC gain");
     ESP_RETURN_ON_ERROR(adc->mute_mic(adc, false), tag, "ADC unmute");
-    if (with_tone) {
-        ESP_RETURN_ON_ERROR(dac->set_fs(dac, &format), tag, "DAC format");
-        ESP_RETURN_ON_ERROR(dac->enable(dac, true), tag, "DAC enable");
-        ESP_RETURN_ON_ERROR(dac->set_vol(dac, -18), tag, "DAC volume");
-    }
-
-    return ESP_OK;
+    return with_tone ? configure_output(-18) : ESP_OK;
 }
 
 esp_err_t measure(bool with_tone) {
@@ -108,6 +117,27 @@ esp_err_t measure(bool with_tone) {
     return ESP_OK;
 }
 } // namespace
+
+esp_err_t play(std::span<const int16_t> pcm) {
+    auto result = configure_output(-10);
+    if (result == ESP_OK) result = amplifier(true);
+    std::array<int32_t, dma_frames * 2> stereo{};
+    while (result == ESP_OK && !pcm.empty()) {
+        const auto count = std::min(pcm.size(), dma_frames);
+        if (count < dma_frames) stereo.fill(0);
+        for (size_t i = 0; i < count; ++i)
+            stereo[2*i] = stereo[2*i+1] = int32_t(pcm[i]) * 65536;
+        size_t written{};
+        const size_t bytes = sizeof(stereo);
+        result = i2s_channel_write(tx, stereo.data(), bytes, &written, 250);
+        if (written != bytes) result = ESP_FAIL;
+        pcm = pcm.subspan(count);
+    }
+    vTaskDelay(pdMS_TO_TICKS(160)); // Drain the six DMA descriptors.
+    const auto off = amplifier(false);
+    const auto muted = dac->enable(dac, false);
+    return result == ESP_OK && off == ESP_OK && muted == ESP_OK ? ESP_OK : ESP_FAIL;
+}
 
 esp_err_t start_capture(i2c_master_bus_handle_t bus) {
     ESP_RETURN_ON_ERROR(amplifier(false), tag, "PA off");

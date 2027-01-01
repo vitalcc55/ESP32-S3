@@ -2,3 +2,6 @@ dependencies:
   idf: "==5.5.7"
   espressif/esp_codec_dev: "1.6.2"
   espressif/esp-sr: "3.0.0"
+  espressif/esp_websocket_client: "^1.5.0"
+  espressif/esp_audio_effects: "^1.0.0"
+  espressif/cjson: "^1.7.19"

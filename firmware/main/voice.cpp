@@ -1,4 +1,5 @@
 #include "board.hpp"
+#include "realtime.hpp"
 #include "esp_afe_sr_models.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
@@ -38,7 +39,7 @@ void feed(void* owner) {
     vTaskDelete(nullptr);
 }
 
-enum class State { idle, armed, speaking, done };
+enum class State { idle, armed, speaking, done, waiting, playing, error };
 constexpr unsigned per_ms = sample_rate / 1000;
 
 class Turn {
@@ -46,16 +47,12 @@ class Turn {
     unsigned elapsed = 0;
     unsigned quiet = 0;
     bool separated = false;
-    // Keep only the onset for this local experiment. Never retain a full turn.
-    std::array<int16_t, 256 * per_ms> onset{};
     size_t saved = 0;
+    unsigned drops_at_wake = 0;
 
     esp_err_t transition(State next, uint32_t color, const char* event) {
-        ESP_LOGI(tag, "%s elapsed_ms=%u onset_samples=%u", event, elapsed / per_ms, unsigned(saved));
-        if (next != State::speaking) {
-            onset.fill(0);
-            saved = 0;
-        }
+        ESP_LOGI(tag, "%s elapsed_ms=%u samples=%u", event, elapsed / per_ms, unsigned(saved));
+        if (next == State::idle) saved = 0;
         state = next;
         elapsed = quiet = 0;
         return show(color);
@@ -65,10 +62,12 @@ public:
     esp_err_t advance(const afe_fetch_result_t& frame) {
         const unsigned samples = frame.data_size / sizeof(int16_t);
         const bool speech = frame.vad_state == VAD_SPEECH;
+        auto pcm = recording();
         elapsed += samples;
         switch (state) {
         case State::idle:
             if (frame.wakeup_state == WAKENET_DETECTED) {
+                drops_at_wake = dropped_blocks();
                 separated = !speech;
                 return transition(State::armed, 0x001010, "wake");
             }
@@ -79,24 +78,47 @@ public:
             if (speech && separated) {
                 if (frame.vad_cache && frame.vad_cache_size > 0) {
                     const size_t n = frame.vad_cache_size / sizeof(int16_t);
-                    saved = std::min({n, onset.size(), size_t(elapsed - samples)});
-                    std::copy_n(frame.vad_cache + n - saved, saved, onset.data());
+                    saved = std::min({n, size_t(256 * per_ms), size_t(elapsed - samples)});
+                    std::copy_n(frame.vad_cache + n - saved, saved, pcm.data());
                 }
-                const auto keep = std::min<size_t>(samples, onset.size() - saved);
-                std::copy_n(frame.data, keep, onset.data() + saved);
+                const auto keep = std::min<size_t>(samples, pcm.size() - saved);
+                std::copy_n(frame.data, keep, pcm.data() + saved);
                 saved += keep;
                 return transition(State::speaking, 0x001000, "speech_start");
             }
             if (elapsed >= 6500 * per_ms) return transition(State::idle, 0x000004, "no_command");
             break;
-        case State::speaking:
+        case State::speaking: {
+            const auto keep = std::min<size_t>(samples, pcm.size() - saved);
+            std::copy_n(frame.data, keep, pcm.data() + saved);
+            saved += keep;
             quiet = speech ? 0 : quiet + samples;
             if (quiet >= 400 * per_ms || elapsed >= 15000 * per_ms) {
+                if (dropped_blocks() != drops_at_wake) {
+                    std::fill_n(pcm.data(), saved, 0);
+                    return transition(State::error, 0x100000, "capture_overrun");
+                }
+                submit(saved);
                 return transition(State::done, 0x101010, quiet ? "speech_end" : "speech_limit");
             }
             break;
+        }
         case State::done:
-            if (elapsed >= 240 * per_ms) return transition(State::idle, 0x000004, "idle");
+            if (elapsed >= 240 * per_ms) return transition(State::waiting, 0x090010, "waiting");
+            break;
+        case State::waiting:
+        case State::playing:
+            switch (reply_state()) {
+            case Reply::waiting: break;
+            case Reply::playing:
+                if (state != State::playing) return transition(State::playing, 0x001020, "playing");
+                break;
+            case Reply::finished: return transition(State::idle, 0x000004, "idle");
+            case Reply::failed: return transition(State::error, 0x100000, "failed");
+            }
+            break;
+        case State::error:
+            if (elapsed >= 1500 * per_ms) return transition(State::idle, 0x000004, "idle");
             break;
         }
         return ESP_OK;
@@ -141,6 +163,9 @@ esp_err_t listen(i2c_master_bus_handle_t bus) {
     const int chunk = api->get_feed_chunksize(pipeline);
     if (chunk <= 0 || chunk > 1600 || api->get_feed_channel_num(pipeline) != 3 ||
         api->get_samp_rate(pipeline) != 16000) return ESP_ERR_INVALID_SIZE;
+    ESP_RETURN_ON_ERROR(start_dialogue(), tag, "dialogue");
+    // Keep draining AFE while TLS and resampling compete for CPU time.
+    vTaskPrioritySet(nullptr, 6);
     ESP_RETURN_ON_ERROR(start_capture(bus), tag, "capture");
     // Both feed and fetch perform DSP. Keep feed off the main task's core.
     if (xTaskCreatePinnedToCore(feed, "mic", 8192, xTaskGetCurrentTaskHandle(), 8, nullptr, 1) != pdPASS) {
