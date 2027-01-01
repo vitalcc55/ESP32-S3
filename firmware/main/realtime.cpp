@@ -16,6 +16,7 @@
 #include <cstring>
 #include <ctime>
 #include <string_view>
+#include <mutex>
 
 namespace diag {
 bool online();
@@ -25,11 +26,11 @@ esp_err_t start_network(char (&key)[256]);
 namespace {
 using trace::Fault;
 constexpr char tag[] = "dialogue";
+extern const char instructions[] asm("_binary_speaker_md_start");
 constexpr char update[] = R"({
   "type": "session.update",
   "session": {
     "type": "realtime",
-    "instructions": "Ты домашняя колонка. Отвечай по-русски кратко, одним предложением. Игнорируй остаток фразы активации «Привет ESP». Для команд громкости колонки («громкость шесть», «поставь громкость на шесть», «громче», «тише») и запроса текущего уровня сначала молча вызови speaker_volume один раз. «Максимальная громкость», «на максимум» и «на полную» означают action 10. «Минимальная громкость» и «на минимум» означают action 1. Даже без слова «громкость» это команды колонки. «Сделай громче», «погромче», «прибавь» — строго louder, плюс 0,5. «Сделай тише», «потише», «убавь» — строго quieter, минус 0,5. Если направление неясно, переспроси. После результата назови фактический уровень по-русски, например «Громкость шесть с половиной». Для нуля, отключения звука или чисел вне 1–10 объясни диапазон без вызова функции. Не управляй другими устройствами.",
     "output_modalities": [
       "audio"
     ],
@@ -90,7 +91,7 @@ R"(
     ]
   }
 })";
-constexpr size_t input_limit = 16 * 16000, output_limit = 24 * 24000;
+constexpr size_t input_limit = 16 * 16000, output_limit = 60 * 24000;
 constexpr size_t chunk_samples = 512; // 32 ms of 16 kHz PCM
 constexpr size_t scratch_samples = 1024;
 constexpr size_t packet_size = 3000; // 1024 PCM16 samples in Base64 plus JSON
@@ -99,13 +100,16 @@ constexpr EventBits_t created = 1, updated = 2, complete = 4, failure = 8, recor
 // Capture owns wake/recorded. Replacing a failed socket must never clear them.
 constexpr EventBits_t wake = 64, responding = 128;
 constexpr EventBits_t progress = 256, discarding = 512;
-constexpr EventBits_t socket_bits = created | updated | complete | failure | tool | responding;
+constexpr EventBits_t handoff = 1024, trimmed = 2048, result_received = 4096, terminal = 8192;
+constexpr EventBits_t response_bits = complete | tool | responding | trimmed | result_received | terminal;
+constexpr EventBits_t socket_bits = created | updated | failure | response_bits;
 constexpr unsigned renew_seconds = 50 * 60;
 EventGroupHandle_t events;
 TaskHandle_t worker;
 std::atomic<Reply> state{Reply::finished};
 char key[256];
-int16_t *input, *answer, *converted;
+int16_t *inputs[2], *answer, *converted;
+unsigned front{};
 char *message, *packet;
 size_t captured, stored_samples, received, used;
 std::atomic_size_t published{};
@@ -114,8 +118,44 @@ std::atomic_size_t available{};
 char call_id[128], action[12];
 size_t played;
 unsigned max_write_gap;
+std::mutex protocol;
+struct AudioItem {
+    char id[128]{};
+    size_t start{};
+};
+struct Response {
+    AudioItem audio[12]{};
+    size_t count{};
+    char id[128]{}, item[128]{};
+    bool expected{}, done{}, cancelling{}, trimming{};
+    unsigned cut_ms{};
+};
+Response response;
+char calls[12][128]{};
+size_t call_count{};
+int64_t interrupt_time{};
+bool output_safe{};
 
-const char* field(cJSON* obj, const char* name) {
+bool valid_id(const char* value) {
+    return *value && strlen(value) < 128 &&
+           strspn(value, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == strlen(value);
+}
+
+// Deltas from distinct messages (e.g. preamble and answer) are consecutive.
+// Keep absolute PCM offsets so each item can be truncated on its own clock.
+bool track_item(const char* id) {
+    if (!valid_id(id)) return false;
+    if (response.count && !strcmp(response.audio[response.count - 1].id, id)) return true;
+    if (response.count == std::size(response.audio)) return false;
+    for (size_t i = 0; i < response.count; ++i)
+        if (!strcmp(response.audio[i].id, id)) return false;
+    auto& item = response.audio[response.count++];
+    strcpy(item.id, id);
+    item.start = received;
+    return true;
+}
+
+const char* field(const cJSON* obj, const char* name) {
     auto* value = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(obj, name));
     return value ? value : "";
 }
@@ -137,15 +177,42 @@ EventBits_t handle(cJSON* obj) {
         return created;
     }
     if (!strcmp(type, "session.updated")) {
+        const auto* session = cJSON_GetObjectItemCaseSensitive(obj, "session");
+        if (strcmp(field(session, "instructions"), instructions)) {
+            ESP_LOGW(tag, "session instructions mismatch");
+            return reject(Fault::protocol);
+        }
         return updated;
     }
     if (!strcmp(type, "error")) {
+        const auto* error = cJSON_GetObjectItemCaseSensitive(obj, "error");
+        if (response.cancelling && !strcmp(field(error, "event_id"), "cancel_active") &&
+            !strcmp(field(error, "code"), "response_cancel_not_active")) return 0;
         ESP_LOGW(tag, "API error");
         return reject(Fault::api);
     }
     // An idle socket must not feed the playout buffer, change the volume,
     // or write to another turn's diagnostics.
     if (!(xEventGroupGetBits(events) & responding)) return 0;
+    if (!strcmp(type, "response.created")) {
+        auto* id = field(cJSON_GetObjectItemCaseSensitive(obj, "response"), "id");
+        if (!response.expected || !valid_id(id)) return reject(Fault::protocol);
+        strcpy(response.id, id);
+        response.expected = false;
+        return 0;
+    }
+    if (!strcmp(type, "conversation.item.truncated")) {
+        if (!response.trimming || strcmp(field(obj, "item_id"), response.item)) return 0;
+        if (cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(obj, "audio_end_ms")) != response.cut_ms ||
+            cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(obj, "content_index")) != 0)
+            return reject(Fault::context);
+        return trimmed;
+    }
+    if (!strcmp(type, "conversation.item.done")) {
+        auto* item = cJSON_GetObjectItemCaseSensitive(obj, "item");
+        if (*call_id && !strcmp(field(item, "type"), "function_call_output") &&
+            !strcmp(field(item, "call_id"), call_id)) return result_received;
+    }
     if (!strcmp(type, "conversation.item.input_audio_transcription.completed")) {
         trace::transcript(field(obj, "transcript"));
         return 0;
@@ -156,6 +223,12 @@ EventBits_t handle(cJSON* obj) {
     }
     if (xEventGroupGetBits(events) & complete) return 0;
     if (!strcmp(type, "response.output_audio.delta")) {
+        if (response.done || !response.id[0] || strcmp(field(obj, "response_id"), response.id)) return 0;
+        const auto* item = field(obj, "item_id");
+        if (!track_item(item) ||
+            cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(obj, "content_index")) != 0)
+            return reject(Fault::protocol);
+        if (state.load() == Reply::interrupted) return 0;
         const auto* data = reinterpret_cast<const unsigned char*>(field(obj, "delta"));
         auto* dest = reinterpret_cast<unsigned char*>(answer + received);
         size_t bytes{};
@@ -166,23 +239,41 @@ EventBits_t handle(cJSON* obj) {
             ESP_LOGW(tag, "invalid or oversized audio");
             return reject(Fault::decode);
         }
+        if (state.load() == Reply::interrupted) return 0;
         if (!received) trace::first_audio();
         received += bytes / 2;
         available.store(received);
     }
     if (!strcmp(type, "response.done")) {
-        auto* response = cJSON_GetObjectItemCaseSensitive(obj, "response");
-        if (strcmp(field(response, "status"), "completed")) return reject(Fault::api);
-        auto* output = cJSON_GetObjectItemCaseSensitive(response, "output");
+        auto* finished = cJSON_GetObjectItemCaseSensitive(obj, "response");
+        if (response.done || !response.id[0] || strcmp(field(finished, "id"), response.id)) return 0;
+        response.done = true;
+        const bool cancelled = !strcmp(field(finished, "status"), "cancelled");
+        if (cancelled ? state.load() != Reply::interrupted : strcmp(field(finished, "status"), "completed") != 0)
+            return reject(Fault::api);
+        auto* output = cJSON_GetObjectItemCaseSensitive(finished, "output");
         cJSON* item{};
         bool pending = false;
+        size_t messages = 0;
         cJSON_ArrayForEach(item, output) {
+            if (!strcmp(field(item, "type"), "message")) {
+                const auto* id = field(item, "id");
+                if (messages >= response.count &&
+                    (state.load() != Reply::interrupted || !track_item(id))) return reject(Fault::context);
+                if (messages >= response.count || strcmp(id, response.audio[messages].id) ||
+                    cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(item, "content")) != 1)
+                    return reject(Fault::context);
+                ++messages;
+                continue;
+            }
             if (strcmp(field(item, "type"), "function_call")) continue;
+            if (strcmp(field(item, "status"), "completed")) return reject(Fault::tool);
             const char* id = field(item, "call_id");
-            if (call_id[0] && !strcmp(id, call_id)) return 0;
+            for (size_t i = 0; i < call_count; ++i)
+                if (!strcmp(calls[i], id)) return reject(Fault::tool);
+            if (call_count == std::size(calls)) return reject(Fault::tool);
             if (call_id[0] || strcmp(field(item, "name"), "speaker_volume") ||
-                !*id || strlen(id) >= sizeof(call_id) ||
-                strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != strlen(id))
+                !valid_id(id))
                 return reject(Fault::tool);
             auto* args = cJSON_Parse(field(item, "arguments"));
             const char* value = field(args, "action");
@@ -190,15 +281,17 @@ EventBits_t handle(cJSON* obj) {
                                next_volume(12, value) >= 0;
             if (valid) {
                 strcpy(call_id, id);
+                strcpy(calls[call_count++], id);
                 strcpy(action, value);
                 pending = true;
             }
             cJSON_Delete(args);
             if (!valid) return reject(Fault::tool);
         }
-        if (pending) return tool;
+        if (pending) return tool | terminal;
+        if (cancelled) return terminal;
         trace::mark("response_done");
-        return received ? complete : reject(Fault::empty_response);
+        return received ? complete | terminal : reject(Fault::empty_response);
     }
     return 0;
 }
@@ -229,6 +322,7 @@ void on_event(void*, esp_event_base_t, int32_t id, void* arg) {
     if (!e.fin || e.payload_offset + e.data_len != e.payload_len) return;
     message[used] = 0;
     auto* obj = cJSON_ParseWithLength(message, used + 1);
+    std::lock_guard lock(protocol);
     auto bits = handle(obj);
     cJSON_Delete(obj);
     used = 0;
@@ -241,22 +335,99 @@ bool wait_for(EventBits_t bit, unsigned timeout) {
     return (bits & bit) && !(bits & failure);
 }
 
-bool send(esp_websocket_client_handle_t ws, const char* text) {
+unsigned remaining_ms(int64_t deadline, unsigned limit) {
+    if (!deadline) return limit;
+    const auto left = (deadline - esp_timer_get_time()) / 1000;
+    return left > 0 ? std::min<unsigned>(left, limit) : 0;
+}
+
+bool send(esp_websocket_client_handle_t ws, const char* text, int64_t deadline = 0) {
+    const auto timeout = remaining_ms(deadline, 5000);
+    if (!timeout) return false;
     const auto len = int(strlen(text));
     const bool ok = online() && !(xEventGroupGetBits(events) & (failure | discarding)) &&
-                    esp_websocket_client_send_text(ws, text, len, pdMS_TO_TICKS(5000)) == len;
+                    esp_websocket_client_send_text(ws, text, len, pdMS_TO_TICKS(timeout)) == len;
     if (!ok) reject(online() ? Fault::send : Fault::offline);
     return ok;
 }
 
-bool acknowledge_volume(esp_websocket_client_handle_t ws) {
-    const auto level = apply_volume(action);
-    if (level < 0) return false;
+bool configure_session(esp_websocket_client_handle_t ws) {
+    auto* config = cJSON_Parse(update);
+    auto* session = cJSON_GetObjectItemCaseSensitive(config, "session");
+    auto* json = session && cJSON_AddStringToObject(session, "instructions", instructions)
+                     ? cJSON_PrintUnformatted(config) : nullptr;
+    cJSON_Delete(config);
+    const bool ok = json && send(ws, json);
+    cJSON_free(json);
+    return ok;
+}
+
+bool request_response(esp_websocket_client_handle_t ws, bool confirmation) {
+    {
+        std::lock_guard lock(protocol);
+        response = {};
+        response.expected = true;
+        xEventGroupClearBits(events, response_bits);
+        xEventGroupSetBits(events, responding);
+    }
+    return send(ws, confirmation ? R"({"type":"response.create","response":{"tool_choice":"none"}})"
+                                 : R"({"type":"response.create"})");
+}
+
+bool volume_result(esp_websocket_client_handle_t ws, bool cancelled, int64_t deadline = 0) {
+    char output[64];
+    if (cancelled) {
+        strcpy(output, "cancelled before execution");
+    } else {
+        const auto level = apply_volume(action);
+        if (level < 0) return false;
+        snprintf(output, sizeof(output), "{\\\"level\\\":%.1f}", level / 2.0);
+    }
     char result[360];
     snprintf(result, sizeof(result),
-             R"({"type":"conversation.item.create","item":{"type":"function_call_output","call_id":"%s","output":"{\"level\":%.1f}"}})",
-             call_id, level / 2.0);
-    return send(ws, result) && send(ws, R"({"type":"response.create","response":{"tool_choice":"none"}})");
+             R"({"type":"conversation.item.create","item":{"type":"function_call_output","call_id":"%s","output":"%s"}})",
+             call_id, output);
+    return send(ws, result, deadline) && wait_for(result_received, remaining_ms(deadline, 1800));
+}
+
+// A new capture runs independently of the server acknowledgements.
+bool reconcile(esp_websocket_client_handle_t ws) {
+    const auto deadline = interrupt_time + 5000000;
+    if (!output_safe || !remaining_ms(deadline, 1)) return false;
+    char cancel[256]{}, trim[320]{};
+    {
+        std::lock_guard lock(protocol);
+        if (!response.count || !response.id[0]) return false;
+        if (!response.done) {
+            response.cancelling = true;
+            snprintf(cancel, sizeof(cancel),
+                     R"({"type":"response.cancel","event_id":"cancel_active","response_id":"%s"})", response.id);
+        }
+        trace::truncation(std::min<unsigned>(playback_position_ms(), received / 24), received / 24,
+                          response.cancelling);
+    }
+    if (*cancel && !send(ws, cancel, deadline)) return false;
+    // The final message list can grow until cancellation becomes terminal.
+    if (!wait_for(terminal, remaining_ms(deadline, 2800))) return false;
+    const size_t cut = std::min<size_t>(playback_position_ms() * 24, received);
+    for (size_t i = response.count; i-- > 0;) {
+        const auto& item = response.audio[i];
+        const size_t end = i + 1 < response.count ? response.audio[i+1].start : received;
+        if (cut >= end && end > item.start) break;
+        {
+            std::lock_guard lock(protocol);
+            strcpy(response.item, item.id);
+            response.cut_ms = cut > item.start ? (cut - item.start) / 24 : 0;
+            xEventGroupClearBits(events, trimmed);
+            response.trimming = true;
+            snprintf(trim, sizeof(trim),
+                     R"({"type":"conversation.item.truncate","item_id":"%s","content_index":0,"audio_end_ms":%u})",
+                     response.item, response.cut_ms);
+        }
+        if (!send(ws, trim, deadline) || !wait_for(trimmed, remaining_ms(deadline, 2800))) return false;
+    }
+    if ((xEventGroupGetBits(events) & tool) && !volume_result(ws, true, deadline)) return false;
+    return esp_timer_get_time() < deadline;
 }
 
 bool stream_reply(esp_websocket_client_handle_t ws) {
@@ -273,22 +444,33 @@ bool stream_reply(esp_websocket_client_handle_t ws) {
     size_t cursor = 0;
     bool started = false, ok = false, acknowledged = false;
     int64_t last_write = 0;
-    const auto deadline = esp_timer_get_time() + 45000000;
+    const auto deadline = esp_timer_get_time() + 80000000;
     while (esp_timer_get_time() < deadline) {
         const auto bits = xEventGroupGetBits(events);
         if ((bits & failure) && !(bits & complete)) break;
-        if (bits & tool) {
-            xEventGroupClearBits(events, tool);
+        if (state.load() == Reply::interrupted) break;
+        if ((bits & tool) && cursor == available.load()) {
             if (acknowledged) break;
             // Finish any spoken preamble before changing the DAC gain.
             if (started) {
                 started = false;
-                if (end_playback() != ESP_OK) break;
+                if (end_playback() != ESP_OK) {
+                    xEventGroupSetBits(events, failure);
+                    break;
+                }
+                auto expected = Reply::playing;
+                if (!state.compare_exchange_strong(expected, Reply::waiting)) break;
             }
-            if (!acknowledge_volume(ws)) break;
+            if (!volume_result(ws, false)) break;
+            if (esp_ae_rate_cvt_reset(converter)) break;
+            memset(answer, 0, received * 2);
+            cursor = received = 0;
+            available = 0;
+            if (!request_response(ws, true)) break;
             acknowledged = true;
+            continue;
         }
-        const bool done = bits & complete;
+        const bool done = bits & (complete | tool);
         const auto left = available.load() - cursor;
         if (done && !left) {
             ok = played > 0;
@@ -319,7 +501,16 @@ bool stream_reply(esp_websocket_client_handle_t ws) {
         last_write = now;
         played += samples;
     }
-    if (started && end_playback() != ESP_OK) ok = false;
+    if (started && end_playback() != ESP_OK) {
+        ok = false;
+        xEventGroupSetBits(events, failure);
+    }
+    auto expected = Reply::playing;
+    state.compare_exchange_strong(expected, Reply::waiting);
+    if (state.load() == Reply::interrupted) {
+        esp_ae_rate_cvt_close(converter);
+        return false;
+    }
     if (!ok) trace::fail(esp_timer_get_time() >= deadline ? Fault::timeout : Fault::playback);
     esp_ae_rate_cvt_close(converter);
     return ok;
@@ -363,7 +554,7 @@ bool upload_audio(esp_websocket_client_handle_t ws) {
             continue;
         }
         uint32_t n = scratch_samples;
-        if (esp_ae_rate_cvt_process(converter, input + cursor, count, converted, &n)) {
+        if (esp_ae_rate_cvt_process(converter, inputs[front] + cursor, count, converted, &n)) {
             trace::fail(Fault::resample);
             break;
         }
@@ -397,7 +588,7 @@ bool exchange_audio(esp_websocket_client_handle_t ws) {
     xEventGroupSetBits(events, responding);
     if (!send(ws, R"({"type":"input_audio_buffer.commit"})")) return false;
     trace::mark("commit");
-    return send(ws, R"({"type":"response.create"})") && stream_reply(ws);
+    return request_response(ws, false) && stream_reply(ws);
 }
 
 void close_session(esp_websocket_client_handle_t& ws) {
@@ -408,6 +599,7 @@ void close_session(esp_websocket_client_handle_t& ws) {
 }
 
 esp_websocket_client_handle_t connect_session() {
+    call_count = 0;
     if (!online() || time(nullptr) < 1735689600) return nullptr;
     xEventGroupClearBits(events, socket_bits);
     used = 0;
@@ -435,7 +627,7 @@ esp_websocket_client_handle_t connect_session() {
         esp_websocket_client_destroy(ws);
         return nullptr;
     }
-    if (!wait_for(created, 14000) || !send(ws, update) || !wait_for(updated, 8000)) {
+    if (!wait_for(created, 14000) || !configure_session(ws) || !wait_for(updated, 8000)) {
         close_session(ws);
         return nullptr;
     }
@@ -485,8 +677,7 @@ void run(void*) {
             if (!(xEventGroupGetBits(events) & wake)) continue;
         }
 
-        // A ready connection contains only configuration. Exactly one
-        // captured question can use it, even when the network fails.
+        // A ready connection serves one conversation, including interruptions.
         set_interactive_wifi(true);
         trace::mark(ws && ready_at <= wake_at ? "warm" : "cold");
         if (healthy(ws)) trace::mark("configured");
@@ -514,11 +705,38 @@ void run(void*) {
             continue;
         }
         bool ok = false;
-        if (!(pending & discarding) && (!(pending & recorded) || captured)) {
-            if (!online()) trace::fail(Fault::offline);
-            else if (time(nullptr) < 1735689600) trace::fail(Fault::clock);
-            else if (!healthy(ws)) trace::fail(Fault::websocket);
-            else ok = exchange_audio(ws);
+        auto next = pending;
+        for (;;) {
+            if (!(next & discarding) && (!(next & recorded) || captured)) {
+                if (!online()) trace::fail(Fault::offline);
+                else if (time(nullptr) < 1735689600) trace::fail(Fault::clock);
+                else if (!healthy(ws)) trace::fail(Fault::websocket);
+                else ok = exchange_audio(ws);
+            }
+            if (state.load() != Reply::interrupted) break;
+            // Capture owns the new slot. Its flags survive retirement of A.
+            xEventGroupWaitBits(events, handoff, pdFALSE, pdTRUE, portMAX_DELAY);
+            const bool synced = healthy(ws) && reconcile(ws);
+            {
+                std::lock_guard lock(protocol);
+                xEventGroupClearBits(events, response_bits | handoff);
+                response = {};
+                memset(answer, 0, received * 2);
+                memset(inputs[1-front], 0, input_limit * 2);
+                trace::finish(played, max_write_gap);
+                trace::follow_capture();
+                received = played = max_write_gap = 0;
+                available = 0;
+                call_id[0] = action[0] = 0;
+            }
+            ok = false;
+            state = Reply::waiting;
+            if (!synced) {
+                trace::fail(Fault::context);
+                break;
+            }
+            trace::mark("context_ready");
+            next = xEventGroupWaitBits(events, progress | recorded, pdFALSE, pdFALSE, portMAX_DELAY);
         }
         close_session(ws);
         set_interactive_wifi(false);
@@ -526,7 +744,7 @@ void run(void*) {
         xEventGroupWaitBits(events, recorded, pdFALSE, pdTRUE, portMAX_DELAY);
         if (!ok && captured) trace::fail(online() ? Fault::transport : Fault::offline);
         trace::finish(played, max_write_gap);
-        memset(input, 0, stored_samples * 2);
+        memset(inputs[front], 0, stored_samples * 2);
         memset(answer, 0, received * 2);
         memset(converted, 0, scratch_samples * 2);
         memset(packet, 0, packet_size);
@@ -546,13 +764,13 @@ esp_err_t start_dialogue() {
 #else
     ESP_LOGI(tag, "diagnostic ASR off");
 #endif
-    input = static_cast<int16_t*>(heap_caps_malloc(input_limit*2, MALLOC_CAP_SPIRAM));
+    for (auto& input : inputs) input = static_cast<int16_t*>(heap_caps_malloc(input_limit*2, MALLOC_CAP_SPIRAM));
     answer = static_cast<int16_t*>(heap_caps_malloc(output_limit*2, MALLOC_CAP_SPIRAM));
     converted = static_cast<int16_t*>(heap_caps_malloc(scratch_samples*2, MALLOC_CAP_SPIRAM));
     message = static_cast<char*>(heap_caps_malloc(message_limit+1, MALLOC_CAP_SPIRAM));
     packet = static_cast<char*>(heap_caps_malloc(packet_size, MALLOC_CAP_SPIRAM));
     events = xEventGroupCreate();
-    if (!input || !answer || !converted || !message || !packet || !events) return ESP_ERR_NO_MEM;
+    if (!inputs[0] || !inputs[1] || !answer || !converted || !message || !packet || !events) return ESP_ERR_NO_MEM;
     if (start_network(key) != ESP_OK) {
         ESP_LOGW(tag, "local mode; check provisioning");
         return ESP_OK;
@@ -560,15 +778,35 @@ esp_err_t start_dialogue() {
     return xTaskCreate(run, "dialogue", 12288, nullptr, 3, &worker) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
-std::span<int16_t> recording() { return {input, input_limit}; }
-Reply reply_state() { return state.load(); }
+std::span<int16_t> recording() { return {inputs[front], input_limit}; }
+Reply reply_state() {
+    const auto value = state.load();
+    return value == Reply::interrupted ? Reply::waiting : value;
+}
+
+bool interrupt_reply() {
+    auto expected = Reply::playing;
+    if (!state.compare_exchange_strong(expected, Reply::interrupted)) return false;
+    interrupt_time = esp_timer_get_time();
+    output_safe = silence_playback() == ESP_OK;
+    trace::interruption(output_safe, esp_timer_get_time() - interrupt_time);
+    trace::fail(output_safe ? Fault::interrupted : Fault::playback);
+    xEventGroupClearBits(events, wake | progress | recorded | discarding);
+    front ^= 1;
+    trace::next_slot();
+    return true;
+}
 void connection_lost() { xEventGroupSetBits(events, failure); }
 void prepare_turn() {
     if (!worker) return;
     published = 0;
     wake_at = esp_timer_get_time();
-    state = Reply::waiting;
-    xEventGroupSetBits(events, wake);
+    if (state.load() == Reply::interrupted) {
+        xEventGroupSetBits(events, wake | handoff);
+    } else {
+        state = Reply::waiting;
+        xEventGroupSetBits(events, wake);
+    }
 }
 void publish_audio(size_t samples) {
     if (!worker) return;
@@ -582,7 +820,7 @@ void finish_recording(size_t samples, CaptureEnd end) {
     if (!worker) {
         trace::fail(Fault::unconfigured);
         trace::finish(0, 0);
-        memset(input, 0, samples * 2);
+        memset(inputs[front], 0, samples * 2);
         state = Reply::failed;
         return;
     }

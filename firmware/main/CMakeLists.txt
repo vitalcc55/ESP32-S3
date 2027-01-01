@@ -1,4 +1,5 @@
 idf_component_register(SRCS "main.cpp" "audio.cpp" "voice.cpp" "network.cpp" "realtime.cpp" "volume.cpp" "diagnostics.cpp"
+    EMBED_TXTFILES "speaker.md"
     PRIV_REQUIRES esp_driver_i2c esp_driver_gpio esp_driver_i2s esp_driver_rmt esp_psram spi_flash
                   esp_wifi esp_event esp_netif mbedtls esp_timer nvs_flash esp_partition)
 target_compile_options(${COMPONENT_LIB} PRIVATE -std=c++20 -Wall -Wextra -Werror)

@@ -7,7 +7,7 @@ EVENT = re.compile(r"\bturn: id=(\d+) t=(\d+) stage=(\w+)(.*)")
 ACTIONS = {"get", "louder", "quieter", "unknown", "off", "volume", "other", "none", "ambiguous"}
 ACTIONS.update(map(str, range(11)))
 RESULTS = set("ok no_command overrun unconfigured offline clock websocket transport timeout model "
-              "protocol api audio_limit decode encode send tool resample playback capture_failed empty_response".split())
+              "protocol api audio_limit decode encode send tool resample playback capture_failed interrupted context empty_response".split())
 
 
 def report(path: Path) -> int:
@@ -24,11 +24,14 @@ def report(path: Path) -> int:
             if stage == "wake" and turn in active:
                 print(f"#{turn} incomplete")
             row = active.setdefault(turn, {})
+            if stage == "context_ready":
+                row["connection"] = "continued"
+                row["sync_ms"] = timestamp
             if stage in {"warm", "cold", "reconnect"}:
                 row["connection"] = stage
             if stage in {"capture", "configured", "upload_start", "first_append", "uploaded", "commit"}:
                 row[stage] = timestamp
-            if stage in {"play", "response_done"}:
+            if stage in {"first_audio", "play", "response_done"}:
                 row.setdefault(stage, timestamp)
             row.update(re.findall(r"(\w+)=([-.\w]+)", fields))
             if stage != "end":
@@ -55,11 +58,21 @@ def report(path: Path) -> int:
             stream = number("streaming")
             if number("play").isdigit() and number("response_done").isdigit():
                 stream = str(int(int(row["play"]) < int(row["response_done"])))
-            print(f"#{turn} {result} asr={hint} tool={action}{change}"
+            # A tool confirmation has its own audio after a spoken preamble.
+            first = interval("capture", "first_audio")
+            if first == "-":
+                first = number("first_ms")
+            context = ""
+            if "sync_ms" in row:
+                context += f" sync_ms={number('sync_ms')}"
+            if "mute_us" in row:
+                context += (f" pa_off={number('pa_off')} mute_us={number('mute_us')}"
+                            f" cut_ms={number('cut_ms')}/{number('received_ms')} cancel={number('cancel')}")
+            print(f"#{turn} {result}{context} asr={hint} tool={action}{change}"
                   f" link={row.get('connection', '-')} wait_ms={interval('capture', 'configured')}"
                   f" lead_ms={interval('first_append', 'capture')}"
                   f" upload_ms={interval('upload_start', 'uploaded')} tail_ms={interval('capture', 'commit')}"
-                  f" drops={number('dma')}/{number('queue')} first_ms={number('first_ms')}"
+                  f" drops={number('dma')}/{number('queue')} first_ms={first}"
                   f" play_ms={number('play_ms')} stream={stream}"
                   f" gap_ms={number('max_write_gap_ms')}" + (" CHECK_INTENT" if mismatch else ""))
             active.pop(turn)

@@ -4,14 +4,17 @@
 #include <string_view>
 
 namespace diag::trace {
-// One in-flight turn. Reset before notifying the worker, summarize only
-// after WebSocket teardown. Cross-task timestamps use the same monotonic clock.
+// Capture may advance one slot while the transport reconciles the old reply.
 enum class Fault {
     none, no_command, overrun, unconfigured, offline, clock, websocket, transport,
     timeout, model, protocol, api, audio_limit, decode, encode, send, tool,
-    resample, playback, capture_failed, empty_response
+    resample, playback, capture_failed, interrupted, context, empty_response
 };
+void next_slot();
+void follow_capture();
 void begin();
+void interruption(bool off, unsigned mute_us);
+void truncation(unsigned cut_ms, unsigned received_ms, bool cancel);
 void fail(Fault reason);
 void mark(const char* stage);
 void capture(std::span<const int16_t> pcm, unsigned dma, unsigned queue, unsigned backlog);

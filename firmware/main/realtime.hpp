@@ -4,7 +4,8 @@
 #include <span>
 
 namespace diag {
-enum class Reply { waiting, playing, failed, finished };
+enum class Reply { waiting, playing, interrupted, failed, finished };
+bool interrupt_reply();
 esp_err_t start_dialogue();
 std::span<int16_t> recording();
 void prepare_turn();
@@ -17,4 +18,6 @@ Reply reply_state();
 esp_err_t begin_playback(float gain_db);
 esp_err_t write_playback(std::span<const int16_t> pcm);
 esp_err_t end_playback();
+esp_err_t silence_playback();
+unsigned playback_position_ms();
 }

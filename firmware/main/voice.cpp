@@ -65,6 +65,7 @@ class Turn {
     unsigned elapsed = 0;
     unsigned quiet = 0;
     bool separated = false;
+    bool interrupted = false;
     size_t saved = 0;
     unsigned dma_before = 0, queue_before = 0;
 
@@ -91,22 +92,29 @@ public:
     esp_err_t advance(const afe_fetch_result_t& frame) {
         const unsigned samples = frame.data_size / sizeof(int16_t);
         const bool speech = frame.vad_state == VAD_SPEECH;
+        const bool answering = state == State::playing || state == State::waiting || state == State::done;
+        if (frame.wakeup_state == WAKENET_DETECTED && (state == State::idle || answering)) {
+            const unsigned dma_at_wake = dropped_blocks();
+            const unsigned queue_at_wake = queue_drops;
+            // The fetched frame remains valid until the next AFE fetch.
+            interrupted = answering && interrupt_reply();
+            if (answering && !interrupted && reply_state() != Reply::finished) return ESP_OK;
+            trace::begin();
+            dma_before = dma_at_wake;
+            queue_before = queue_at_wake;
+            prepare_turn();
+            separated = !speech;
+            saved = 0;
+            if (speech) {
+                saved = std::min<size_t>(samples, recording().size());
+                std::copy_n(frame.data, saved, recording().data());
+            }
+            return transition(State::armed, 0x001010, "wake");
+        }
         auto pcm = recording();
         elapsed += samples;
         switch (state) {
         case State::idle:
-            if (frame.wakeup_state == WAKENET_DETECTED) {
-                trace::begin();
-                dma_before = dropped_blocks();
-                queue_before = queue_drops;
-                prepare_turn();
-                separated = !speech;
-                if (speech) {
-                    saved = std::min<size_t>(samples, pcm.size());
-                    std::copy_n(frame.data, saved, pcm.data());
-                }
-                return transition(State::armed, 0x001010, "wake");
-            }
             break;
         case State::armed:
             // A short VAD tail belongs to the wake phrase. Longer continuous
@@ -115,7 +123,9 @@ public:
                 auto keep = std::min<size_t>(samples, pcm.size() - saved);
                 std::copy_n(frame.data, keep, pcm.data() + saved);
                 saved += keep;
-                if (elapsed >= 544 * per_ms)
+                // After a loud reply the wake tail plus VAD hangover lasted
+                // up to 928 ms on this board. Keep the entire prefix locally.
+                if (elapsed >= (interrupted ? 992u : 544u) * per_ms)
                     return transition(State::speaking, 0x001000, "continuous_speech");
             }
             if (!speech && !separated) {
@@ -167,6 +177,7 @@ public:
         case State::waiting:
         case State::playing:
             switch (reply_state()) {
+            case Reply::interrupted:
             case Reply::waiting: break;
             case Reply::playing:
                 if (state != State::playing) return transition(State::playing, 0x001020, "playing");
