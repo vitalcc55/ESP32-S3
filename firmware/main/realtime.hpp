@@ -8,6 +8,9 @@ namespace diag {
 enum class DialogueStatus { waiting, follow_up, playing, failed, finished };
 bool interrupt_reply();
 bool session_failed();
+// Terminal input failure: callable by capture/feed even before dialogue starts.
+// Only signals the worker; the audio owner later joins it via stop_dialogue().
+void request_dialogue_stop();
 void stop_dialogue();
 esp_err_t start_dialogue(const char* realtime_key);
 std::span<int16_t> recording();

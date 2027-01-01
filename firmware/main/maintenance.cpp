@@ -1,4 +1,5 @@
 #include "maintenance.hpp"
+#include "network.hpp"
 #include "esp_app_desc.h"
 #include "esp_app_format.h"
 #include "esp_flash.h"
@@ -193,15 +194,22 @@ void serve(esp_tls_t* tls) {
     const auto* target = esp_ota_get_next_update_partition(nullptr);
     Mode idle = Mode::idle;
     if (!target || target->address == running->address || len < 4096 || len > target->size ||
-        state(running) != ESP_OTA_IMG_VALID || pending.load() || !healthy() ||
+        state(running) != ESP_OTA_IMG_VALID || pending.load() ||
         !mode.compare_exchange_strong(idle, Mode::updating)) {
         reply(tls, "BUSY_OR_INVALID\n");
         return;
     }
-    esp_wifi_set_ps(WIFI_PS_NONE);
+    // Reserve the mode first. A known capture stop must also reject the
+    // admission if it occurred between validation and reservation.
+    if (!healthy()) {
+        mode = Mode::idle;
+        reply(tls, "BUSY_OR_INVALID\n");
+        return;
+    }
+    set_wifi_power_save(false);
     event(tag, "upload start slot=%s bytes=%u", target->label, unsigned(len));
     if (!install(tls, target, len, digest)) {
-        esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+        set_wifi_power_save(true);
         event(tag, "upload rejected");
         mode = Mode::idle;
         reply(tls, "REJECTED\n");

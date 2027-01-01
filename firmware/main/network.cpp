@@ -9,10 +9,12 @@
 #include "freertos/timers.h"
 #include <atomic>
 #include <cstring>
+#include <ctime>
 
 namespace diag {
 namespace {
 constexpr char tag[] = "network";
+constexpr std::time_t earliest_valid_time = 1735689600; // 2025-01-01 UTC
 std::atomic_bool connected{};
 TimerHandle_t retry{};
 std::atomic<void (*)()> notify_loss{};
@@ -41,8 +43,10 @@ void on_network_loss(void (*notify)()) { notify_loss.store(notify); }
 
 bool online() { return connected.load(); }
 
-void set_interactive_wifi(bool active) {
-    if (esp_wifi_set_ps(active ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM) != ESP_OK)
+bool clock_ready() { return std::time(nullptr) >= earliest_valid_time; }
+
+void set_wifi_power_save(bool enabled) {
+    if (esp_wifi_set_ps(enabled ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE) != ESP_OK)
         ESP_LOGW(tag, "power mode unchanged");
 }
 

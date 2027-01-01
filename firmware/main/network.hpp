@@ -12,6 +12,7 @@ struct SpeakerSettings {
 esp_err_t read_settings(SpeakerSettings& settings);
 esp_err_t start_network(const WifiCredentials& wifi);
 bool online();
-void set_interactive_wifi(bool active);
+bool clock_ready();
+void set_wifi_power_save(bool enabled);
 void on_network_loss(void (*notify)());
 }

@@ -258,6 +258,8 @@ esp_err_t end_playback() {
     }
     const bool drained = tx_eof.load() - last > dma_depth;
     xSemaphoreTake(pa_lock, portMAX_DELAY);
+    // The final EOF may make the last receipt eligible only after the loop exits.
+    if (drained) retire_writes();
     const auto off = amplifier_may_be_on ? amplifier(false) : ESP_OK;
     if (off == ESP_OK) amplifier_may_be_on = false;
     const auto muted = dac->enable(dac, false);

@@ -31,6 +31,10 @@ unsigned capture_drops() { return dropped_blocks() + queue_drops.load(); }
 
 void mark_frontend_stopped() {
     maintenance::audio_stopped();
+#ifndef SPEAKER_WAKE_TEST
+    // Close cloud admission immediately, even while the owner waits in AFE fetch.
+    request_dialogue_stop();
+#endif
     stopped = true;
 }
 
@@ -249,7 +253,8 @@ public:
             const auto reason = capture_stop(dma || queue, quiet, elapsed);
             if (reason != CaptureStop::none) {
                 if (reason == CaptureStop::lost_frames) stop_upload();
-                trace::capture(pcm.first(saved), dma, queue, uxQueueMessagesWaiting(mic_blocks));
+                if (pcm.empty()) trace::mark("capture_unavailable");
+                else trace::capture(pcm.first(saved), dma, queue, uxQueueMessagesWaiting(mic_blocks));
                 if (reason == CaptureStop::lost_frames) {
                     trace::fail(trace::Fault::overrun);
                     finish_recording(saved, CaptureEnd::discard);
