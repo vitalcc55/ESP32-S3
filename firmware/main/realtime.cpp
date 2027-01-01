@@ -1,5 +1,7 @@
 #include "maintenance.hpp"
 #include "realtime.hpp"
+#include "board.hpp"
+#include "network.hpp"
 #include "diagnostics.hpp"
 #include "volume.hpp"
 #include "tools.hpp"
@@ -21,9 +23,6 @@
 #include <mutex>
 
 namespace diag {
-bool online();
-void set_interactive_wifi(bool active);
-esp_err_t start_network(char (&key)[256]);
 
 namespace {
 using trace::Fault;
@@ -72,10 +71,11 @@ constexpr EventBits_t handoff = 1024, trimmed = 2048, result_received = 4096, te
 constexpr EventBits_t response_started = 32768;
 constexpr EventBits_t response_bits = response_started | complete | tool | responding | trimmed | result_received | terminal;
 constexpr EventBits_t socket_bits = created | updated | failure | response_bits;
-constexpr EventBits_t input_stopped = 16384;
+constexpr EventBits_t input_stopped = 16384, worker_exited = 65536;
 constexpr unsigned renew_seconds = 50 * 60;
 EventGroupHandle_t events;
 TaskHandle_t worker;
+enum class Reply { waiting, interruptible_operation, follow_up, playing, interrupted, failed, finished };
 std::atomic<Reply> state{Reply::finished};
 char key[256];
 int16_t *inputs[2], *answer, *converted;
@@ -612,7 +612,7 @@ bool upload_audio(esp_websocket_client_handle_t ws) {
         // A notification arriving after this point survives until the next pass.
         const auto bits = xEventGroupClearBits(events, progress);
         const bool done = bits & recorded;
-        if ((bits & (failure | discarding)) || (done && !captured)) break;
+        if ((bits & (input_stopped | failure | discarding)) || (done && !captured)) break;
         const auto limit = done ? captured : published.load();
         const auto count = std::min(chunk_samples, limit - cursor);
         if (done && !count) {
@@ -621,7 +621,7 @@ bool upload_audio(esp_websocket_client_handle_t ws) {
             break;
         }
         if (!done && count < chunk_samples) {
-            xEventGroupWaitBits(events, progress | recorded | failure | discarding, pdFALSE, pdFALSE, portMAX_DELAY);
+            xEventGroupWaitBits(events, progress | recorded | failure | discarding | input_stopped, pdFALSE, pdFALSE, portMAX_DELAY);
             continue;
         }
         uint32_t n = scratch_samples;
@@ -671,7 +671,7 @@ void close_session(esp_websocket_client_handle_t& ws) {
 
 esp_websocket_client_handle_t connect_session() {
     call_count = 0;
-    if (!online() || time(nullptr) < 1735689600) return nullptr;
+    if (!online() || time(nullptr) < 1735689600 || (xEventGroupGetBits(events) & input_stopped)) return nullptr;
     xEventGroupClearBits(events, socket_bits);
     used = 0;
     const auto start = esp_timer_get_time();
@@ -719,6 +719,8 @@ void run(void*) {
     for (;;) {
         if (xEventGroupGetBits(events) & input_stopped) {
             close_session(ws);
+            set_interactive_wifi(false);
+            xEventGroupSetBits(events, worker_exited);
             vTaskDelete(nullptr);
             return;
         }
@@ -727,7 +729,7 @@ void run(void*) {
             available = 0;
             pending_output_id[0] = 0;
             if (!online() || time(nullptr) < 1735689600) {
-                if (!(xEventGroupWaitBits(events, wake, pdFALSE, pdFALSE, pdMS_TO_TICKS(500)) & wake))
+                if (!(xEventGroupWaitBits(events, wake | input_stopped, pdFALSE, pdFALSE, pdMS_TO_TICKS(500)) & wake))
                     continue;
             }
             ws = connect_session();
@@ -749,7 +751,7 @@ void run(void*) {
         }
         if (!ws && !(xEventGroupGetBits(events) & wake)) {
             ESP_LOGW(tag, "session retry_s=%u", backoff);
-            xEventGroupWaitBits(events, wake, pdFALSE, pdFALSE, pdMS_TO_TICKS(backoff * 1000));
+            xEventGroupWaitBits(events, wake | input_stopped, pdFALSE, pdFALSE, pdMS_TO_TICKS(backoff * 1000));
             backoff = std::min(backoff * 2, 60u);
             if (!(xEventGroupGetBits(events) & wake)) continue;
         }
@@ -758,7 +760,8 @@ void run(void*) {
         set_interactive_wifi(true);
         trace::mark(ws && ready_at <= wake_at ? "warm" : "cold");
         if (healthy(ws)) trace::mark("configured");
-        const auto bits = xEventGroupWaitBits(events, progress | recorded | failure, pdFALSE, pdFALSE, portMAX_DELAY);
+        const auto bits = xEventGroupWaitBits(events, progress | recorded | failure | input_stopped, pdFALSE, pdFALSE, portMAX_DELAY);
+        if (bits & input_stopped) continue;
         if (!healthy(ws)) {
             close_session(ws);
             if (!(bits & discarding) && (!(bits & recorded) || captured)) {
@@ -769,7 +772,8 @@ void run(void*) {
             }
         }
         // Reconnect only before upload. A partially sent turn is never replayed.
-        const auto pending = xEventGroupWaitBits(events, progress | recorded, pdFALSE, pdFALSE, portMAX_DELAY);
+        const auto pending = xEventGroupWaitBits(events, progress | recorded | input_stopped, pdFALSE, pdFALSE, portMAX_DELAY);
+        if (pending & input_stopped) continue;
         // Wake alone did not publish PCM. Keep socket state (including any
         // concurrent failure) and the original deadline, never a used session.
         if ((pending & recorded) && !(pending & (progress | discarding)) &&
@@ -794,7 +798,7 @@ void run(void*) {
             const bool interrupted = state.load() == Reply::interrupted;
             if (interrupted) {
                 // Capture owns the new slot. Its flags survive retirement of A.
-                xEventGroupWaitBits(events, handoff, pdFALSE, pdTRUE, portMAX_DELAY);
+                if (xEventGroupWaitBits(events, handoff | input_stopped, pdFALSE, pdFALSE, portMAX_DELAY) & input_stopped) break;
             } else {
                 if (!ok || conversation_ended || (xEventGroupGetBits(events) & input_stopped)) break;
                 if (!healthy(ws)) {
@@ -858,12 +862,20 @@ void run(void*) {
         state = ok || !captured ? Reply::finished : Reply::failed;
     }
 }
+
+void release_dialogue_buffers() {
+    for (auto& input : inputs) { heap_caps_free(input); input = nullptr; }
+    heap_caps_free(answer);
+    heap_caps_free(converted);
+    heap_caps_free(message);
+    heap_caps_free(packet);
+}
 } // namespace
 
-esp_err_t start_dialogue() {
+esp_err_t start_dialogue(const char* realtime_key) {
     // IDF 5.5 logs the full Upgrade request on a failed write.
     esp_log_level_set("transport_ws", ESP_LOG_NONE);
-    load_volume();
+    snprintf(key, sizeof(key), "%s", realtime_key);
 #ifdef SPEAKER_TRACE_ASR
     ESP_LOGI(tag, "diagnostic ASR enabled");
 #else
@@ -874,21 +886,30 @@ esp_err_t start_dialogue() {
     converted = static_cast<int16_t*>(heap_caps_malloc(scratch_samples*2, MALLOC_CAP_SPIRAM));
     message = static_cast<char*>(heap_caps_malloc(message_limit+1, MALLOC_CAP_SPIRAM));
     packet = static_cast<char*>(heap_caps_malloc(packet_size, MALLOC_CAP_SPIRAM));
-    events = xEventGroupCreate();
-    if (!inputs[0] || !inputs[1] || !answer || !converted || !message || !packet || !events) return ESP_ERR_NO_MEM;
-    if (start_network(key) != ESP_OK) {
-        ESP_LOGW(tag, "local mode; check provisioning");
+    static StaticEventGroup_t signal_storage;
+    events = xEventGroupCreateStatic(&signal_storage);
+    if (inputs[0] && inputs[1] && answer && converted && message && packet && events &&
+        xTaskCreate(run, "dialogue", 12288, nullptr, 3, &worker) == pdPASS) {
+        on_network_loss([] { xEventGroupSetBits(events, failure); });
         return ESP_OK;
     }
-    const auto service = maintenance::start();
-    if (service != ESP_OK) ESP_LOGW(tag, "maintenance unavailable: %s", esp_err_to_name(service));
-    return xTaskCreate(run, "dialogue", 12288, nullptr, 3, &worker) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+    release_dialogue_buffers();
+    return ESP_ERR_NO_MEM;
 }
 
-std::span<int16_t> recording() { return {inputs[front], input_limit}; }
-Reply reply_state() {
-    const auto value = state.load();
-    return value == Reply::interrupted ? Reply::waiting : value;
+std::span<int16_t> recording() {
+    return worker ? std::span<int16_t>(inputs[front], input_limit) : std::span<int16_t>{};
+}
+
+DialogueStatus dialogue_status() {
+    switch (state.load()) {
+    case Reply::follow_up: return DialogueStatus::follow_up;
+    case Reply::playing: return DialogueStatus::playing;
+    case Reply::finished: return DialogueStatus::finished;
+    case Reply::failed: return DialogueStatus::failed;
+    // Transport reconciliation and interruptible work have no separate LED state.
+    default: return DialogueStatus::waiting;
+    }
 }
 
 bool interrupt_reply() {
@@ -904,9 +925,15 @@ bool interrupt_reply() {
     trace::next_slot();
     return true;
 }
-void stop_dialogue_input() { if (worker) xEventGroupSetBits(events, input_stopped | failure); }
-bool session_failed() { return !online() || (xEventGroupGetBits(events) & failure); }
-void connection_lost() { xEventGroupSetBits(events, failure); }
+void stop_dialogue() {
+    if (!worker) return;
+    on_network_loss(nullptr);
+    xEventGroupSetBits(events, input_stopped | failure);
+    xEventGroupWaitBits(events, worker_exited, pdFALSE, pdFALSE, portMAX_DELAY);
+    worker = nullptr;
+    release_dialogue_buffers();
+}
+bool session_failed() { return !worker || !online() || (xEventGroupGetBits(events) & (failure | input_stopped)); }
 void prepare_turn() {
     if (!worker) return;
     published = 0;
@@ -930,7 +957,6 @@ void finish_recording(size_t samples, CaptureEnd end) {
     if (!worker) {
         trace::fail(Fault::unconfigured);
         trace::finish(0, 0);
-        memset(inputs[front], 0, samples * 2);
         state = Reply::failed;
         return;
     }

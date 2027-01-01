@@ -1,4 +1,5 @@
 #include "maintenance.hpp"
+#include "network.hpp"
 #include "esp_check.h"
 #include "esp_flash.h"
 #include "esp_rom_crc.h"
@@ -10,11 +11,11 @@
 #include <cstring>
 
 namespace diag {
-void connection_lost();
 namespace {
 constexpr char tag[] = "network";
 std::atomic_bool connected{};
 TimerHandle_t retry{};
+std::atomic<void (*)()> notify_loss{};
 
 void connect_station(TimerHandle_t) {
     if (!connected && esp_wifi_connect() != ESP_OK) ESP_LOGW(tag, "connect pending");
@@ -29,12 +30,14 @@ void changed(void*, esp_event_base_t base, int32_t id, void*) {
         ESP_LOGI(tag, "online");
     } else {
         connected = false;
-        connection_lost();
+        if (const auto notify = notify_loss.load()) notify();
         maintenance::event(tag, "offline retry");
         ESP_LOGW(tag, "offline; retry");
     }
 }
 } // namespace
+
+void on_network_loss(void (*notify)()) { notify_loss.store(notify); }
 
 bool online() { return connected.load(); }
 
@@ -43,23 +46,30 @@ void set_interactive_wifi(bool active) {
         ESP_LOGW(tag, "power mode unchanged");
 }
 
-esp_err_t start_network(char (&key)[256]) {
-    // tools/provision.py reserves one sector in the gap before ota_0.
-    struct Settings {
-        char magic[8], ssid[33], password[65], token[256];
+esp_err_t read_settings(SpeakerSettings& settings) {
+    // Match the existing single-sector provision.py wire format.
+    struct StoredSettings {
+        char magic[8];
+        SpeakerSettings values;
         uint8_t checksum[4];
-    } settings{};
-    static_assert(sizeof(Settings) == 366);
-    ESP_RETURN_ON_ERROR(esp_flash_read(nullptr, &settings, 0x10000, sizeof(settings)), tag, "settings");
-    const auto crc = esp_rom_crc32_le(0, reinterpret_cast<const uint8_t*>(&settings), 362);
-    if (memcmp(settings.magic, "SPKR_CFG", 8) || memcmp(settings.checksum, &crc, 4) ||
-        settings.token[255] || strncmp(settings.token, "sk-", 3) || !settings.ssid[0]) {
+    } stored{};
+    static_assert(sizeof(StoredSettings) == 366);
+    ESP_RETURN_ON_ERROR(esp_flash_read(nullptr, &stored, 0x10000, sizeof(stored)), tag, "settings");
+    const auto crc = esp_rom_crc32_le(0, reinterpret_cast<const uint8_t*>(&stored),
+                                      sizeof(stored) - sizeof(stored.checksum));
+    if (memcmp(stored.magic, "SPKR_CFG", 8) || memcmp(stored.checksum, &crc, 4) || !stored.values.wifi.ssid[0])
         return ESP_ERR_INVALID_CRC;
-    }
-    memcpy(key, settings.token, sizeof(key));
+    settings = stored.values;
+    // A missing cloud credential does not disable LAN maintenance.
+    if (settings.realtime_key[255] || strncmp(settings.realtime_key, "sk-", 3))
+        settings.realtime_key[0] = 0;
+    return ESP_OK;
+}
+
+esp_err_t start_network(const WifiCredentials& wifi) {
     wifi_config_t station{};
-    memcpy(station.sta.ssid, settings.ssid, sizeof(station.sta.ssid));
-    memcpy(station.sta.password, settings.password, sizeof(station.sta.password));
+    memcpy(station.sta.ssid, wifi.ssid, sizeof(station.sta.ssid));
+    memcpy(station.sta.password, wifi.password, sizeof(station.sta.password));
     station.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
     esp_log_level_set("wifi", ESP_LOG_NONE);
     esp_log_level_set("esp_netif_handlers", ESP_LOG_NONE);
