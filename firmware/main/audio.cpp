@@ -9,6 +9,8 @@
 #include "esp_check.h"
 #include "esp_rom_crc.h"
 #include <atomic>
+#include <memory>
+#include <new>
 
 namespace diag {
 namespace {
@@ -16,7 +18,6 @@ constexpr char tag[] = "audio";
 i2s_chan_handle_t tx{}, rx{};
 const audio_codec_if_t *adc{}, *dac{};
 bool ready{};
-constexpr size_t dma_frames = 320;
 constexpr unsigned dma_depth = 6;
 std::atomic_uint tx_eof{};
 std::atomic_bool silenced{};
@@ -151,24 +152,33 @@ esp_err_t configure_codecs(bool with_tone) {
 
 esp_err_t measure(bool with_tone) {
     ESP_RETURN_ON_ERROR(configure_codecs(with_tone), tag, "codec setup");
-    std::array<Frame, block_frames> in{};
-    std::array<int32_t, block_frames * 2> out{};
+    struct ProbeBuffers {
+        DmaBlock in{};
+        std::array<int32_t, dma_frames * 2> out{};
+    };
+    // Keep both whole descriptors off the main task's stack during diagnostics.
+    const std::unique_ptr<ProbeBuffers> buffers(new (std::nothrow) ProbeBuffers);
+    if (!buffers) return ESP_ERR_NO_MEM;
+    auto& [in, out] = *buffers;
     static_assert(sizeof(in) == sizeof(out));
     Levels levels;
-    constexpr int settle = 20;
-    const int blocks = with_tone ? 60 : 300;
+    constexpr int block_ms = dma_frames * 1000 / sample_rate;
+    constexpr int settle = 200 / block_ms;
+    // Round PA lead time up to a full DMA block.
+    constexpr int pa_lead = (50 + block_ms - 1) / block_ms;
+    const int blocks = (with_tone ? 600 : 3000) / block_ms;
     for (int block = -settle; block < blocks; ++block) {
         if (with_tone) {
-            if (block == -5) ESP_RETURN_ON_ERROR(amplifier(true), tag, "PA on");
+            if (block == -pa_lead) ESP_RETURN_ON_ERROR(amplifier(true), tag, "PA on");
             if (block == 0) {
-                for (unsigned i = 0; i < block_frames; ++i) out[i*2] = out[i*2+1] = tone(i);
+                for (unsigned i = 0; i < dma_frames; ++i) out[i*2] = out[i*2+1] = tone(i);
             }
-            if (block == 40) out.fill(0);
+            if (block == 400 / block_ms) out.fill(0);
             size_t written{};
             ESP_RETURN_ON_ERROR(i2s_channel_write(tx, out.data(), sizeof(out), &written, 150), tag, "TX");
             if (written != sizeof(out)) return ESP_ERR_INVALID_SIZE;
         }
-        ESP_RETURN_ON_ERROR(read_frames(in), tag, "RX");
+        ESP_RETURN_ON_ERROR(read_dma_block(in), tag, "RX");
         if (block >= 0) levels.observe(in);
     }
     for (unsigned i = 0; i < levels.slots.size(); ++i) {
@@ -289,10 +299,12 @@ void stop_capture() {
     ESP_ERROR_CHECK_WITHOUT_ABORT(i2s_channel_disable(tx));
 }
 
-esp_err_t read_frames(std::span<Frame> frames) {
+esp_err_t read_dma_block(DmaBlock& block) {
+    // IDF may discard an unread descriptor tail when its RX queue is nearly full.
+    // Consume every descriptor completely; callers assemble their own DSP chunks.
     size_t received{};
-    ESP_RETURN_ON_ERROR(i2s_channel_read(rx, frames.data(), frames.size_bytes(), &received, 150), tag, "RX");
-    return received == frames.size_bytes() ? ESP_OK : ESP_ERR_INVALID_SIZE;
+    ESP_RETURN_ON_ERROR(i2s_channel_read(rx, block.data(), sizeof(block), &received, 150), tag, "RX");
+    return received == sizeof(block) ? ESP_OK : ESP_ERR_INVALID_SIZE;
 }
 
 unsigned dropped_blocks() { return overruns.load(std::memory_order_relaxed); }

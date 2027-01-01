@@ -7,8 +7,6 @@
 #include <span>
 
 namespace diag {
-constexpr unsigned block_frames = 160;
-
 struct Level {
     uint64_t energy{};
     unsigned peak{};

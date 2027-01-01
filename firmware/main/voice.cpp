@@ -40,24 +40,27 @@ void mark_frontend_stopped() {
 
 void capture(void* owner) {
     const int count = api->get_feed_chunksize(pipeline);
-    auto* raw = new (std::nothrow) Frame[count];
+    auto* raw = new (std::nothrow) DmaBlock;
     auto* mmr = new (std::nothrow) int16_t[count * 3];
+    int filled = 0;
     while (raw && mmr && !stopped.load()) {
-        if (read_frames({raw, static_cast<size_t>(count)}) != ESP_OK) break;
+        if (read_dma_block(*raw) != ESP_OK) break;
         // ES7210 in 2 x 32-bit mode gives RMNM. AFE consumes MMR.
-        for (int i = 0; i < count; ++i) {
-            mmr[3*i] = raw[i][1];
-            mmr[3*i+1] = raw[i][3];
-            mmr[3*i+2] = raw[i][0];
-        }
-        queued_samples.fetch_add(count);
-        if (xQueueSend(mic_blocks, mmr, 0) != pdTRUE) {
-            queued_samples.fetch_sub(count);
-            ++queue_drops;
+        for (const auto& frame : *raw) {
+            mmr[3*filled] = frame[1];
+            mmr[3*filled+1] = frame[3];
+            mmr[3*filled+2] = frame[0];
+            if (++filled != count) continue;
+            queued_samples.fetch_add(count);
+            if (xQueueSend(mic_blocks, mmr, 0) != pdTRUE) {
+                queued_samples.fetch_sub(count);
+                ++queue_drops;
+            }
+            filled = 0;
         }
     }
     mark_frontend_stopped();
-    delete[] raw;
+    delete raw;
     delete[] mmr;
     xTaskNotifyGive(static_cast<TaskHandle_t>(owner));
     vTaskDelete(nullptr);
