@@ -187,14 +187,12 @@ cJSON* search(const char* key, const char* query, bool (*stop)(), int64_t turn_d
     const bool abandoned = phase.compare_exchange_strong(running, Phase::cancelled);
     const auto elapsed = (esp_timer_get_time() - start) / 1000;
     maintenance::event("search", "ms=%u result=%s", unsigned(elapsed),
-                       stop() ? "cancelled" : esp_timer_get_time() >= deadline ? "timeout" :
-                       !abandoned && result ? "ok" : "unverified");
-    if (abandoned) return nullptr;
+                       abandoned ? (stop() ? "cancelled" : "timeout") :
+                       result ? "ok" : "unverified");
+    if (abandoned) return nullptr; // worker owns cleanup; don't wait for an old search
+    // Completion won the race. Keep its actual result for the old call's ACK;
+    // the dialogue worker independently suppresses speech after interruption.
     auto* answer = result;
-    if (esp_timer_get_time() >= deadline || stop()) {
-        cJSON_Delete(answer);
-        answer = nullptr;
-    }
     phase = Phase::idle;
     return answer;
 }
