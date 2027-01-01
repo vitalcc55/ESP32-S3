@@ -134,7 +134,7 @@ size_t captured, stored_samples, received, used;
 std::atomic_size_t published{};
 int64_t wake_at;
 std::atomic_size_t available{};
-char call_id[128]{};
+char pending_output_id[128]{};
 tools::Batch batch;
 size_t played;
 unsigned max_write_gap;
@@ -236,8 +236,8 @@ EventBits_t handle(cJSON* obj) {
     }
     if (!strcmp(type, "conversation.item.done")) {
         auto* item = cJSON_GetObjectItemCaseSensitive(obj, "item");
-        if (*call_id && !strcmp(field(item, "type"), "function_call_output") &&
-            !strcmp(field(item, "call_id"), call_id)) return result_received;
+        if (*pending_output_id && !strcmp(field(item, "type"), "function_call_output") &&
+            !strcmp(field(item, "call_id"), pending_output_id)) return result_received;
     }
     if (!strcmp(type, "conversation.item.input_audio_transcription.completed")) {
         trace::transcript(field(obj, "transcript"));
@@ -349,7 +349,14 @@ void on_event(void*, esp_event_base_t, int32_t id, void* arg) {
 
 bool wait_for(EventBits_t bit, unsigned timeout) {
     const auto bits = xEventGroupWaitBits(events, bit | failure, pdFALSE, pdFALSE, pdMS_TO_TICKS(timeout));
-    if (!(bits & (bit | failure))) ESP_LOGW(tag, "setup timeout stage=%u", unsigned(bit));
+    if (!(bits & (bit | failure))) {
+        if (bit == result_received) {
+            trace::mark("output_ack_timeout");
+            reject(Fault::context);
+        } else {
+            ESP_LOGW(tag, "event timeout stage=%u", unsigned(bit));
+        }
+    }
     return (bits & bit) && !(bits & failure);
 }
 
@@ -361,7 +368,10 @@ unsigned remaining_ms(int64_t deadline, unsigned limit) {
 
 bool send(esp_websocket_client_handle_t ws, const char* text, int64_t deadline = 0) {
     const auto timeout = remaining_ms(deadline, 5000);
-    if (!timeout) return false;
+    if (!timeout) {
+        reject(Fault::timeout);
+        return false;
+    }
     const auto len = int(strlen(text));
     const bool ok = online() && !(xEventGroupGetBits(events) & (failure | discarding)) &&
                     esp_websocket_client_send_text(ws, text, len, pdMS_TO_TICKS(timeout)) == len;
@@ -385,7 +395,7 @@ bool request_response(esp_websocket_client_handle_t ws, bool confirmation) {
         std::lock_guard lock(protocol);
         response = {};
         batch = {};
-        call_id[0] = 0;
+        pending_output_id[0] = 0;
         response.expected = true;
         playback_started = false;
         xEventGroupClearBits(events, response_bits);
@@ -397,20 +407,44 @@ bool request_response(esp_websocket_client_handle_t ws, bool confirmation) {
 
 bool stop_tool() { return state.load() == Reply::interrupted || session_failed(); }
 
+char* serialize_tool_output(const tools::Call& call, const cJSON* result) {
+    auto* event = cJSON_Parse(R"({"type":"conversation.item.create","item":{"type":"function_call_output"}})");
+    auto* item = cJSON_GetObjectItemCaseSensitive(event, "item");
+    char* value = cJSON_PrintUnformatted(result);
+    char* json = value && cJSON_AddStringToObject(item, "call_id", call.id) &&
+                 cJSON_AddStringToObject(item, "output", value) ? cJSON_PrintUnformatted(event) : nullptr;
+    cJSON_free(value);
+    cJSON_Delete(event);
+    return json;
+}
+
 bool deliver(esp_websocket_client_handle_t ws, const tools::Call& call, cJSON* output, int64_t deadline) {
-    if (!output) return false;
-    auto* json = tools::output_event(call, output);
+    auto* json = output ? serialize_tool_output(call, output) : nullptr;
     cJSON_Delete(output);
-    if (!json) return false;
+    if (!json) {
+        // The action may already have taken effect; it is not safe to report cancellation.
+        xEventGroupSetBits(events, reject(Fault::tool));
+        return false;
+    }
     {
         std::lock_guard lock(protocol);
         xEventGroupClearBits(events, result_received);
-        strcpy(call_id, call.id);
+        strcpy(pending_output_id, call.id);
     }
-    const bool sent = send(ws, json, deadline);
+    const bool acknowledged = send(ws, json, deadline) &&
+                              wait_for(result_received, remaining_ms(deadline, 1800));
     cJSON_free(json);
-    if (!sent || !wait_for(result_received, remaining_ms(deadline, 1800))) return false;
-    ++batch.delivered;
+    if (!acknowledged) {
+        // A short write or missing ACK leaves server history ambiguous. Retire
+        // this socket instead of letting reconcile send a second output for it.
+        xEventGroupSetBits(events, failure);
+        return false;
+    }
+    {
+        std::lock_guard lock(protocol);
+        pending_output_id[0] = 0;
+        ++batch.delivered;
+    }
     return true;
 }
 
@@ -527,6 +561,7 @@ bool stream_reply(esp_websocket_client_handle_t ws) {
             if (started) {
                 started = false;
                 if (end_playback() != ESP_OK) {
+                    trace::fail(Fault::playback);
                     xEventGroupSetBits(events, failure);
                     break;
                 }
@@ -538,7 +573,11 @@ bool stream_reply(esp_websocket_client_handle_t ws) {
                 ok = true;
                 break;
             }
-            if (stop_tool() || esp_ae_rate_cvt_reset(converter)) break;
+            if (stop_tool()) break;
+            if (esp_ae_rate_cvt_reset(converter)) {
+                trace::fail(Fault::resample);
+                break;
+            }
             if (searched && state.load() == Reply::waiting) state = Reply::searching;
             memset(answer, 0, received * 2);
             cursor = received = 0;
@@ -568,20 +607,27 @@ bool stream_reply(esp_websocket_client_handle_t ws) {
         if (!samples) continue;
         if (!started) {
             started = true;
-            if (begin_playback(gain_db()) != ESP_OK) break;
+            if (begin_playback(gain_db()) != ESP_OK) {
+                trace::fail(Fault::playback);
+                break;
+            }
             auto before = searched ? Reply::searching : Reply::waiting;
             if (!state.compare_exchange_strong(before, Reply::playing)) break;
             playback_started = true;
             trace::playback(left, done, gain_db());
             last_write = 0;
         }
-        if (write_playback({converted, samples}) != ESP_OK) break;
+        if (write_playback({converted, samples}) != ESP_OK) {
+            trace::fail(Fault::playback);
+            break;
+        }
         const auto now = esp_timer_get_time();
         if (last_write) max_write_gap = std::max(max_write_gap, unsigned((now-last_write)/1000));
         last_write = now;
         played += samples;
     }
     if (started && end_playback() != ESP_OK) {
+        trace::fail(Fault::playback);
         ok = false;
         xEventGroupSetBits(events, failure);
     }
@@ -593,7 +639,7 @@ bool stream_reply(esp_websocket_client_handle_t ws) {
         esp_ae_rate_cvt_close(converter);
         return false;
     }
-    if (!ok) trace::fail(esp_timer_get_time() >= deadline ? Fault::timeout : Fault::playback);
+    if (!ok && esp_timer_get_time() >= deadline) trace::fail(Fault::timeout);
     esp_ae_rate_cvt_close(converter);
     return ok;
 }
@@ -737,7 +783,7 @@ void run(void*) {
         if (!ws) {
             used = received = played = max_write_gap = 0;
             available = 0;
-            call_id[0] = 0;
+            pending_output_id[0] = 0;
             if (!online() || time(nullptr) < 1735689600) {
                 if (!(xEventGroupWaitBits(events, wake, pdFALSE, pdFALSE, pdMS_TO_TICKS(500)) & wake))
                     continue;
@@ -839,7 +885,7 @@ void run(void*) {
                 if (interrupted) trace::follow_capture();
                 received = played = max_write_gap = 0;
                 available = 0;
-                call_id[0] = 0;
+                pending_output_id[0] = 0;
             }
             ok = false;
             if (interrupted) {
