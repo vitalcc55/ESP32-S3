@@ -20,7 +20,7 @@ struct Call {
 
 struct Batch {
     Call items[2]{};
-    size_t count{}, delivered{};
+    size_t count{};
     bool append(const char* id, const char* name, const char* arguments);
 };
 

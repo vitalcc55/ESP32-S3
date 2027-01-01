@@ -85,7 +85,6 @@ size_t captured, stored_samples, received, used;
 std::atomic_size_t published{};
 int64_t wake_at;
 std::atomic_size_t available{};
-char pending_output_id[128]{};
 tools::Batch batch;
 size_t played;
 unsigned max_write_gap;
@@ -96,8 +95,8 @@ struct AudioItem {
 };
 struct Response {
     AudioItem audio[12]{};
-    size_t count{};
-    char id[128]{}, item[128]{};
+    size_t count{}, acknowledged_outputs{};
+    char id[128]{}, item[128]{}, pending_output_id[128]{};
     bool expected{}, done{}, cancelling{}, trimming{};
     unsigned cut_ms{};
 };
@@ -185,8 +184,8 @@ EventBits_t handle(cJSON* obj) {
     }
     if (!strcmp(type, "conversation.item.done")) {
         auto* item = cJSON_GetObjectItemCaseSensitive(obj, "item");
-        if (*pending_output_id && !strcmp(field(item, "type"), "function_call_output") &&
-            !strcmp(field(item, "call_id"), pending_output_id)) return result_received;
+        if (*response.pending_output_id && !strcmp(field(item, "type"), "function_call_output") &&
+            !strcmp(field(item, "call_id"), response.pending_output_id)) return result_received;
     }
     if (!strcmp(type, "conversation.item.input_audio_transcription.completed")) {
         trace::transcript(field(obj, "transcript"));
@@ -347,7 +346,6 @@ bool request_response(esp_websocket_client_handle_t ws, bool confirmation) {
         std::lock_guard lock(protocol);
         response = {};
         batch = {};
-        pending_output_id[0] = 0;
         response.expected = true;
         playback_started = false;
         xEventGroupClearBits(events, response_bits);
@@ -381,7 +379,7 @@ bool deliver(esp_websocket_client_handle_t ws, const tools::Call& call, cJSON* o
     {
         std::lock_guard lock(protocol);
         xEventGroupClearBits(events, result_received);
-        strcpy(pending_output_id, call.id);
+        strcpy(response.pending_output_id, call.id);
     }
     const bool acknowledged = send(ws, json, deadline) &&
                               wait_for(result_received, remaining_ms(deadline, 1800));
@@ -394,16 +392,16 @@ bool deliver(esp_websocket_client_handle_t ws, const tools::Call& call, cJSON* o
     }
     {
         std::lock_guard lock(protocol);
-        pending_output_id[0] = 0;
-        ++batch.delivered;
+        response.pending_output_id[0] = 0;
+        ++response.acknowledged_outputs;
     }
     return true;
 }
 
 bool dispatch(esp_websocket_client_handle_t ws, tools::Turn& turn, const tools::ExecutionContext& context,
               bool& interruptible_reply) {
-    while (batch.delivered < batch.count) {
-        const auto& call = batch.items[batch.delivered];
+    while (response.acknowledged_outputs < batch.count) {
+        const auto& call = batch.items[response.acknowledged_outputs];
         if (context.stopped() || !remaining_ms(context.deadline_us, 1)) return false;
         const auto admission = turn.admit(call);
         if (admission == tools::Admission::interruptible) {
@@ -415,7 +413,7 @@ bool dispatch(esp_websocket_client_handle_t ws, tools::Turn& turn, const tools::
         if (outcome.result == tools::Result::finish) return true;
         // An interrupt after execution cannot turn a confirmed effect into "cancelled".
         if (!deliver(ws, call, std::move(outcome).take_output(), context.deadline_us) || context.stopped()) return false;
-        if (admission == tools::Admission::interruptible && batch.delivered < batch.count) {
+        if (admission == tools::Admission::interruptible && response.acknowledged_outputs < batch.count) {
             auto expected = Reply::interruptible_operation;
             if (!state.compare_exchange_strong(expected, Reply::waiting)) return false;
         }
@@ -461,8 +459,8 @@ bool reconcile(esp_websocket_client_handle_t ws) {
         }
         if (!send(ws, trim, deadline) || !wait_for(trimmed, remaining_ms(deadline, 2800))) return false;
     }
-    while (batch.delivered < batch.count) {
-        if (!deliver(ws, batch.items[batch.delivered], cJSON_Parse(R"({"error":"cancelled"})"), deadline))
+    while (response.acknowledged_outputs < batch.count) {
+        if (!deliver(ws, batch.items[response.acknowledged_outputs], cJSON_Parse(R"({"error":"cancelled"})"), deadline))
             return false;
     }
     return esp_timer_get_time() < deadline;
@@ -725,9 +723,9 @@ void run(void*) {
             return;
         }
         if (!ws) {
+            response = {};
             used = received = played = max_write_gap = 0;
             available = 0;
-            pending_output_id[0] = 0;
             if (!online() || time(nullptr) < 1735689600) {
                 if (!(xEventGroupWaitBits(events, wake | input_stopped, pdFALSE, pdFALSE, pdMS_TO_TICKS(500)) & wake))
                     continue;
@@ -830,7 +828,6 @@ void run(void*) {
                 if (interrupted) trace::follow_capture();
                 received = played = max_write_gap = 0;
                 available = 0;
-                pending_output_id[0] = 0;
             }
             ok = false;
             if (interrupted) {
