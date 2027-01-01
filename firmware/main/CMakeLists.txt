@@ -1,7 +1,11 @@
-idf_component_register(SRCS "main.cpp" "audio.cpp" "voice.cpp" "network.cpp" "realtime.cpp"
+idf_component_register(SRCS "main.cpp" "audio.cpp" "voice.cpp" "network.cpp" "realtime.cpp" "volume.cpp" "diagnostics.cpp"
     PRIV_REQUIRES esp_driver_i2c esp_driver_gpio esp_driver_i2s esp_driver_rmt esp_psram spi_flash
-                  esp_wifi esp_event esp_netif mbedtls esp_timer)
+                  esp_wifi esp_event esp_netif mbedtls esp_timer nvs_flash esp_partition)
 target_compile_options(${COMPONENT_LIB} PRIVATE -std=c++20 -Wall -Wextra -Werror)
+option(SPEAKER_TRACE_ASR "Request separately billed input transcription for diagnostic hints" OFF)
+if(SPEAKER_TRACE_ASR)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE SPEAKER_TRACE_ASR=1)
+endif()
 
 # The factory partition table has no model partition. Keep both models inside
 # the OTA application so updating voice never touches XiaoZhi's assets.

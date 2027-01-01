@@ -1,0 +1,57 @@
+"""Summarize structured turn events from a local serial capture; never echo raw lines."""
+import argparse
+from pathlib import Path
+import re
+
+EVENT = re.compile(r"\bturn: id=(\d+) t=(\d+) stage=(\w+)(.*)")
+ACTIONS = {"get", "louder", "quieter", "unknown", "off", "volume", "other", "none", "ambiguous"}
+ACTIONS.update(map(str, range(11)))
+RESULTS = set("ok no_command overrun unconfigured offline clock websocket transport timeout model "
+              "protocol api audio_limit decode encode send tool resample playback empty_response".split())
+
+
+def report(path: Path) -> int:
+    active: dict[str, dict[str, str]] = {}
+    count = 0
+    with path.open(encoding="utf-8", errors="replace") as log:
+        for line in log:
+            event = EVENT.search(line)
+            if not event:
+                continue
+            turn, _, stage, fields = event.groups()
+            if stage in {"idle", "failed", "capture_overrun", "no_command", "waiting", "playing"}:
+                continue
+            if stage == "wake" and turn in active:
+                print(f"#{turn} incomplete")
+            row = active.setdefault(turn, {})
+            row.update(re.findall(r"(\w+)=([-.\w]+)", fields))
+            if stage != "end":
+                continue
+            count += 1
+            result = row.get("result", "")
+            hint, action = row.get("hint", ""), row.get("action", "")
+            if result not in RESULTS or hint not in ACTIONS or action not in ACTIONS:
+                print(f"#{turn} unsupported record")
+                active.pop(turn)
+                continue
+
+            def number(key: str) -> str:
+                value = row.get(key, "")
+                return value if re.fullmatch(r"-?\d+(\.\d+)?", value) else "-"
+
+            mismatch = hint in {"louder", "quieter", *map(str, range(1, 11))} and hint != action
+            change = f" {number('from')}->{number('to')}" if "from" in row else ""
+            print(f"#{turn} {result} asr={hint} tool={action}{change}"
+                  f" drops={number('dma')}/{number('queue')} first_ms={number('first_ms')}"
+                  f" play_ms={number('play_ms')} stream={number('streaming')}"
+                  f" gap_ms={number('max_write_gap_ms')}" + (" CHECK_INTENT" if mismatch else ""))
+            active.pop(turn)
+    for turn in active:
+        print(f"#{turn} incomplete")
+    return 0 if count else 1
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log", type=Path)
+    raise SystemExit(report(parser.parse_args().log))

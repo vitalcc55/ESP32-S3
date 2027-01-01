@@ -66,7 +66,7 @@ esp_err_t prepare(i2c_master_bus_handle_t bus) {
     return ESP_OK;
 }
 
-esp_err_t configure_output(int gain) {
+esp_err_t configure_output(float gain) {
     esp_codec_dev_sample_info_t format{};
     format.sample_rate = sample_rate;
     format.channel = 2;
@@ -118,9 +118,13 @@ esp_err_t measure(bool with_tone) {
 }
 } // namespace
 
-esp_err_t play(std::span<const int16_t> pcm) {
-    auto result = configure_output(-10);
-    if (result == ESP_OK) result = amplifier(true);
+esp_err_t begin_playback(float gain_db) {
+    ESP_RETURN_ON_ERROR(configure_output(gain_db), tag, "speaker");
+    return amplifier(true);
+}
+
+esp_err_t write_playback(std::span<const int16_t> pcm) {
+    auto result = ESP_OK;
     std::array<int32_t, dma_frames * 2> stereo{};
     while (result == ESP_OK && !pcm.empty()) {
         const auto count = std::min(pcm.size(), dma_frames);
@@ -133,10 +137,14 @@ esp_err_t play(std::span<const int16_t> pcm) {
         if (written != bytes) result = ESP_FAIL;
         pcm = pcm.subspan(count);
     }
+    return result;
+}
+
+esp_err_t end_playback() {
     vTaskDelay(pdMS_TO_TICKS(160)); // Drain the six DMA descriptors.
     const auto off = amplifier(false);
     const auto muted = dac->enable(dac, false);
-    return result == ESP_OK && off == ESP_OK && muted == ESP_OK ? ESP_OK : ESP_FAIL;
+    return off == ESP_OK && muted == ESP_OK ? ESP_OK : ESP_FAIL;
 }
 
 esp_err_t start_capture(i2c_master_bus_handle_t bus) {

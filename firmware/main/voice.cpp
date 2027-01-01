@@ -1,10 +1,12 @@
 #include "board.hpp"
+#include "diagnostics.hpp"
 #include "realtime.hpp"
 #include "esp_afe_sr_models.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/queue.h"
 #include "model_path.h"
 #include <algorithm>
 #include <atomic>
@@ -17,8 +19,11 @@ extern const uint8_t bundle[] asm("_binary_srmodels_bin_start");
 const esp_afe_sr_iface_t* api{};
 esp_afe_sr_data_t* pipeline{};
 std::atomic_bool stopped{};
+QueueHandle_t mic_blocks;
+std::atomic_uint queue_drops{};
+unsigned capture_drops() { return dropped_blocks() + queue_drops.load(); }
 
-void feed(void* owner) {
+void capture(void* owner) {
     const int count = api->get_feed_chunksize(pipeline);
     auto* raw = new (std::nothrow) Frame[count];
     auto* mmr = new (std::nothrow) int16_t[count * 3];
@@ -30,7 +35,7 @@ void feed(void* owner) {
             mmr[3*i+1] = raw[i][3];
             mmr[3*i+2] = raw[i][0];
         }
-        if (api->feed(pipeline, mmr) <= 0) break;
+        if (xQueueSend(mic_blocks, mmr, 0) != pdTRUE) ++queue_drops;
     }
     stopped = true;
     delete[] raw;
@@ -39,7 +44,20 @@ void feed(void* owner) {
     vTaskDelete(nullptr);
 }
 
-enum class State { idle, armed, speaking, done, waiting, playing, error };
+void feed(void* owner) {
+    const int count = api->get_feed_chunksize(pipeline);
+    auto* mmr = new (std::nothrow) int16_t[count * 3];
+    while (mmr && !stopped.load()) {
+        if (xQueueReceive(mic_blocks, mmr, pdMS_TO_TICKS(250)) != pdTRUE) continue;
+        if (api->feed(pipeline, mmr) <= 0) break;
+    }
+    stopped = true;
+    delete[] mmr;
+    xTaskNotifyGive(static_cast<TaskHandle_t>(owner));
+    vTaskDelete(nullptr);
+}
+
+enum class State { idle, armed, speaking, done, waiting, playing, cancelling, error };
 constexpr unsigned per_ms = sample_rate / 1000;
 
 class Turn {
@@ -48,10 +66,10 @@ class Turn {
     unsigned quiet = 0;
     bool separated = false;
     size_t saved = 0;
-    unsigned drops_at_wake = 0;
+    unsigned dma_before = 0, queue_before = 0;
 
     esp_err_t transition(State next, uint32_t color, const char* event) {
-        ESP_LOGI(tag, "%s elapsed_ms=%u samples=%u", event, elapsed / per_ms, unsigned(saved));
+        if (next != State::armed) trace::mark(event);
         if (next == State::idle) saved = 0;
         state = next;
         elapsed = quiet = 0;
@@ -67,14 +85,33 @@ public:
         switch (state) {
         case State::idle:
             if (frame.wakeup_state == WAKENET_DETECTED) {
-                drops_at_wake = dropped_blocks();
+                trace::begin();
+                dma_before = dropped_blocks();
+                queue_before = queue_drops;
+                prepare_turn();
                 separated = !speech;
+                if (speech) {
+                    saved = std::min<size_t>(samples, pcm.size());
+                    std::copy_n(frame.data, saved, pcm.data());
+                }
                 return transition(State::armed, 0x001010, "wake");
             }
             break;
         case State::armed:
-            // The wake phrase itself can still occupy VAD's trailing window.
-            if (!speech) separated = true;
+            // A short VAD tail belongs to the wake phrase. Longer continuous
+            // speech can already contain the command, so keep it from detection.
+            if (!separated && speech) {
+                auto keep = std::min<size_t>(samples, pcm.size() - saved);
+                std::copy_n(frame.data, keep, pcm.data() + saved);
+                saved += keep;
+                if (elapsed >= 544 * per_ms)
+                    return transition(State::speaking, 0x001000, "continuous_speech");
+            }
+            if (!speech && !separated) {
+                std::fill_n(pcm.data(), saved, 0);
+                saved = 0;
+                separated = true;
+            }
             if (speech && separated) {
                 if (frame.vad_cache && frame.vad_cache_size > 0) {
                     const size_t n = frame.vad_cache_size / sizeof(int16_t);
@@ -86,16 +123,25 @@ public:
                 saved += keep;
                 return transition(State::speaking, 0x001000, "speech_start");
             }
-            if (elapsed >= 6500 * per_ms) return transition(State::idle, 0x000004, "no_command");
+            if (elapsed >= 6500 * per_ms) {
+                trace::fail(trace::Fault::no_command);
+                submit(0);
+                return transition(State::cancelling, 0x000004, "no_command");
+            }
             break;
         case State::speaking: {
             const auto keep = std::min<size_t>(samples, pcm.size() - saved);
             std::copy_n(frame.data, keep, pcm.data() + saved);
             saved += keep;
             quiet = speech ? 0 : quiet + samples;
-            if (quiet >= 400 * per_ms || elapsed >= 15000 * per_ms) {
-                if (dropped_blocks() != drops_at_wake) {
+            if (quiet >= 288 * per_ms || elapsed >= 15000 * per_ms) {
+                const auto dma = dropped_blocks() - dma_before;
+                const auto queue = queue_drops.load() - queue_before;
+                trace::capture(pcm.first(saved), dma, queue, uxQueueMessagesWaiting(mic_blocks));
+                if (dma || queue) {
+                    trace::fail(trace::Fault::overrun);
                     std::fill_n(pcm.data(), saved, 0);
+                    submit(0);
                     return transition(State::error, 0x100000, "capture_overrun");
                 }
                 submit(saved);
@@ -117,8 +163,10 @@ public:
             case Reply::failed: return transition(State::error, 0x100000, "failed");
             }
             break;
+        case State::cancelling:
         case State::error:
-            if (elapsed >= 1500 * per_ms) return transition(State::idle, 0x000004, "idle");
+            if (reply_state() != Reply::waiting && (state == State::cancelling || elapsed >= 1500 * per_ms))
+                return transition(State::idle, 0x000004, "idle");
             break;
         }
         return ESP_OK;
@@ -166,9 +214,24 @@ esp_err_t listen(i2c_master_bus_handle_t bus) {
     ESP_RETURN_ON_ERROR(start_dialogue(), tag, "dialogue");
     // Keep draining AFE while TLS and resampling compete for CPU time.
     vTaskPrioritySet(nullptr, 6);
+    // Keep draining DMA when AFE stalls during TLS. The queue stays empty
+    // in steady state and holds up to 1.5 s at the current 1024-frame chunk.
+    static StaticQueue_t control;
+    constexpr unsigned depth = 24;
+    const size_t bytes = chunk * 3 * sizeof(int16_t);
+    auto* storage = static_cast<uint8_t*>(heap_caps_malloc(depth * bytes, MALLOC_CAP_SPIRAM));
+    if (!storage) return ESP_ERR_NO_MEM;
+    mic_blocks = xQueueCreateStatic(depth, bytes, storage, &control);
+    if (!mic_blocks) return ESP_ERR_NO_MEM;
     ESP_RETURN_ON_ERROR(start_capture(bus), tag, "capture");
     // Both feed and fetch perform DSP. Keep feed off the main task's core.
-    if (xTaskCreatePinnedToCore(feed, "mic", 8192, xTaskGetCurrentTaskHandle(), 8, nullptr, 1) != pdPASS) {
+    if (xTaskCreatePinnedToCore(capture, "mic", 4096, xTaskGetCurrentTaskHandle(), 15, nullptr, 1) != pdPASS) {
+        stop_capture();
+        return ESP_ERR_NO_MEM;
+    }
+    if (xTaskCreatePinnedToCore(feed, "afe_feed", 8192, xTaskGetCurrentTaskHandle(), 8, nullptr, 1) != pdPASS) {
+        stopped = true;
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         stop_capture();
         return ESP_ERR_NO_MEM;
     }
@@ -176,27 +239,23 @@ esp_err_t listen(i2c_master_bus_handle_t bus) {
     esp_err_t result = show(0x000004);
     ESP_LOGI(tag, "ready MMR feed=%d fetch=%d", chunk, api->get_fetch_chunksize(pipeline));
     unsigned processed = 0;
-    bool last_speech = false;
     while (result == ESP_OK && !stopped.load()) {
         const auto* frame = api->fetch(pipeline);
         if (!frame || frame->ret_value != ESP_OK || !frame->data || frame->data_size <= 0) break;
         processed += frame->data_size / sizeof(int16_t);
-        const bool speech = frame->vad_state == VAD_SPEECH;
-        if (last_speech != speech) {
-            ESP_LOGI(tag, "vad=%d level=%.1f", speech, frame->data_volume);
-            last_speech = speech;
-        }
         result = turn.advance(*frame);
         if (processed >= sample_rate * 15) {
             processed -= sample_rate * 15;
-            ESP_LOGI(tag, "alive drops=%u internal=%zu psram=%zu stack=%u", dropped_blocks(),
+            ESP_LOGI(tag, "alive drops=%u queued=%u internal=%zu psram=%zu stack=%u", capture_drops(),
+                     unsigned(uxQueueMessagesWaiting(mic_blocks)),
                      heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                      heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
                      unsigned(uxTaskGetStackHighWaterMark(nullptr)));
         }
     }
     stopped = true;
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
+    ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
     stop_capture();
     api->destroy(pipeline);
     esp_srmodel_deinit(models);
