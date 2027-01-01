@@ -20,7 +20,8 @@ def report(path: Path) -> int:
             if not event:
                 continue
             turn, timestamp, stage, fields = event.groups()
-            if stage in {"idle", "failed", "capture_overrun", "no_command", "waiting", "playing"}:
+            if stage in {"idle", "failed", "capture_overrun", "no_command", "waiting", "playing",
+                         "speech_end", "speech_limit"}:
                 continue
             if stage in {"wake", "follow_up"} and turn in active:
                 print(f"#{turn} incomplete")
