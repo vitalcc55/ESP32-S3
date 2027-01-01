@@ -21,9 +21,17 @@ def report(path: Path) -> int:
             turn, timestamp, stage, fields = event.groups()
             if stage in {"idle", "failed", "capture_overrun", "no_command", "waiting", "playing"}:
                 continue
-            if stage == "wake" and turn in active:
+            if stage in {"wake", "follow_up"} and turn in active:
                 print(f"#{turn} incomplete")
             row = active.setdefault(turn, {})
+            if stage == "follow_up":
+                row["connection"] = "follow_up"
+            if stage == "conversation_end":
+                row["exit"] = "voice"
+            if stage in {"no_quiet_gap", "session_lost", "session_limit"}:
+                row["exit"] = stage
+            if stage == "window_timeout":
+                row["exit"] = "silence"
             if stage == "context_ready":
                 row["connection"] = "continued"
                 row["sync_ms"] = timestamp
@@ -62,7 +70,7 @@ def report(path: Path) -> int:
             first = interval("capture", "first_audio")
             if first == "-":
                 first = number("first_ms")
-            context = ""
+            context = f" exit={row['exit']}" if row.get("exit") in {"voice", "silence", "no_quiet_gap", "session_lost", "session_limit"} else ""
             if "sync_ms" in row:
                 context += f" sync_ms={number('sync_ms')}"
             if "mute_us" in row:

@@ -3,6 +3,7 @@
 #include "realtime.hpp"
 #include "esp_afe_sr_models.h"
 #include "esp_check.h"
+#include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -20,7 +21,7 @@ const esp_afe_sr_iface_t* api{};
 esp_afe_sr_data_t* pipeline{};
 std::atomic_bool stopped{};
 QueueHandle_t mic_blocks;
-std::atomic_uint queue_drops{};
+std::atomic_uint queue_drops{}, queued_samples{};
 unsigned capture_drops() { return dropped_blocks() + queue_drops.load(); }
 
 void capture(void* owner) {
@@ -35,7 +36,11 @@ void capture(void* owner) {
             mmr[3*i+1] = raw[i][3];
             mmr[3*i+2] = raw[i][0];
         }
-        if (xQueueSend(mic_blocks, mmr, 0) != pdTRUE) ++queue_drops;
+        queued_samples.fetch_add(count);
+        if (xQueueSend(mic_blocks, mmr, 0) != pdTRUE) {
+            queued_samples.fetch_sub(count);
+            ++queue_drops;
+        }
     }
     stopped = true;
     delete[] raw;
@@ -57,20 +62,23 @@ void feed(void* owner) {
     vTaskDelete(nullptr);
 }
 
-enum class State { idle, armed, speaking, done, waiting, playing, cancelling, error };
+enum class State { idle, armed, follow_up, speaking, done, waiting, playing, cancelling, error };
 constexpr unsigned per_ms = sample_rate / 1000;
 
 class Turn {
     State state = State::idle;
     unsigned elapsed = 0;
     unsigned quiet = 0;
+    int64_t follow_up_deadline = 0;
+    unsigned fetched = 0, pending_audio = 0;
+    bool window_open = false;
     bool separated = false;
     bool interrupted = false;
     size_t saved = 0;
     unsigned dma_before = 0, queue_before = 0;
 
     esp_err_t transition(State next, uint32_t color, const char* event) {
-        if (next != State::armed && next != State::cancelling) trace::mark(event);
+        if (next != State::armed && next != State::follow_up && next != State::cancelling) trace::mark(event);
         if (next == State::idle) saved = 0;
         state = next;
         elapsed = quiet = 0;
@@ -81,9 +89,22 @@ class Turn {
         return result;
     }
 
+    esp_err_t start_speech(const afe_fetch_result_t& frame, size_t history) {
+        auto pcm = recording();
+        if (frame.vad_cache && frame.vad_cache_size > 0) {
+            const size_t n = frame.vad_cache_size / sizeof(int16_t);
+            saved = std::min({n, size_t(256 * per_ms), history});
+            std::copy_n(frame.vad_cache + n - saved, saved, pcm.data());
+        }
+        const auto keep = std::min(frame.data_size / sizeof(int16_t), pcm.size() - saved);
+        std::copy_n(frame.data, keep, pcm.data() + saved);
+        saved += keep;
+        return transition(State::speaking, 0x001000, "speech_start");
+    }
+
 public:
     void abort_capture() {
-        if (state != State::armed && state != State::speaking) return;
+        if (state != State::armed && state != State::follow_up && state != State::speaking) return;
         stop_upload();
         trace::fail(trace::Fault::capture_failed);
         finish_recording(saved, CaptureEnd::discard);
@@ -91,6 +112,7 @@ public:
 
     esp_err_t advance(const afe_fetch_result_t& frame) {
         const unsigned samples = frame.data_size / sizeof(int16_t);
+        fetched += samples;
         const bool speech = frame.vad_state == VAD_SPEECH;
         const bool answering = state == State::playing || state == State::waiting || state == State::done;
         if (frame.wakeup_state == WAKENET_DETECTED && (state == State::idle || answering)) {
@@ -116,6 +138,38 @@ public:
         switch (state) {
         case State::idle:
             break;
+        case State::follow_up:
+            if (session_failed()) {
+                trace::fail(trace::Fault::transport);
+                finish_recording(0, CaptureEnd::discard);
+                return transition(State::error, 0x100000, "failed");
+            }
+            if (esp_timer_get_time() >= follow_up_deadline) {
+                trace::mark(window_open ? "window_timeout" : "no_quiet_gap");
+                trace::fail(trace::Fault::no_command);
+                finish_recording(0, CaptureEnd::discard);
+                return transition(State::cancelling, 0x000004, "no_command");
+            }
+            // Drain pre-existing mic and AFE backlog before showing turquoise.
+            if (!window_open) {
+                if (elapsed <= pending_audio || speech) {
+                    quiet = 0;
+                    break;
+                }
+                quiet += samples;
+                if (quiet < 96 * per_ms) break;
+                window_open = true;
+                quiet = 0;
+                // Allow the 128 ms speech detector to confirm an onset at the edge.
+                follow_up_deadline = esp_timer_get_time() + 8128000;
+                trace::mark("window_open");
+                return show(0x001010);
+            }
+            if (!speech) {
+                quiet += samples;
+                break;
+            }
+            return start_speech(frame, quiet);
         case State::armed:
             // A short VAD tail belongs to the wake phrase. Longer continuous
             // speech can already contain the command, so keep it from detection.
@@ -133,17 +187,7 @@ public:
                 saved = 0;
                 separated = true;
             }
-            if (speech && separated) {
-                if (frame.vad_cache && frame.vad_cache_size > 0) {
-                    const size_t n = frame.vad_cache_size / sizeof(int16_t);
-                    saved = std::min({n, size_t(256 * per_ms), size_t(elapsed - samples)});
-                    std::copy_n(frame.vad_cache + n - saved, saved, pcm.data());
-                }
-                const auto keep = std::min<size_t>(samples, pcm.size() - saved);
-                std::copy_n(frame.data, keep, pcm.data() + saved);
-                saved += keep;
-                return transition(State::speaking, 0x001000, "speech_start");
-            }
+            if (speech && separated) return start_speech(frame, elapsed - samples);
             if (elapsed >= 6500 * per_ms) {
                 trace::fail(trace::Fault::no_command);
                 finish_recording(saved, CaptureEnd::discard);
@@ -177,6 +221,17 @@ public:
         case State::waiting:
         case State::playing:
             switch (reply_state()) {
+            case Reply::follow_up:
+                saved = 0;
+                dma_before = dropped_blocks();
+                queue_before = queue_drops;
+                trace::begin(true);
+                prepare_turn();
+                window_open = false;
+                pending_audio = queued_samples.load() - fetched;
+                // Abort if the pipeline cannot settle, e.g. sustained speech.
+                follow_up_deadline = esp_timer_get_time() + 2000000;
+                return transition(State::follow_up, 0x090010, "follow_up");
             case Reply::interrupted:
             case Reply::waiting: break;
             case Reply::playing:
@@ -277,6 +332,7 @@ esp_err_t listen(i2c_master_bus_handle_t bus) {
         }
     }
     turn.abort_capture();
+    stop_dialogue_input();
     stopped = true;
     ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
     ulTaskNotifyTake(pdFALSE, portMAX_DELAY);

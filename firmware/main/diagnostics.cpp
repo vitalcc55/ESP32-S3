@@ -66,7 +66,7 @@ const char* classify(std::string_view text) {
 
 void next_slot() { voice_slot ^= 1; }
 void follow_capture() { transport_slot = voice_slot; }
-void begin() {
+void begin(bool follow_up) {
     mic.store(xTaskGetCurrentTaskHandle());
     auto& d = current();
     d.id = ++serial;
@@ -79,7 +79,7 @@ void begin() {
 #endif
     strcpy(d.selected, "none");
     d.fault = Fault::none;
-    mark("wake");
+    mark(follow_up ? "follow_up" : "wake");
 }
 
 void mark(const char* stage) {

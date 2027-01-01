@@ -12,7 +12,7 @@ enum class Fault {
 };
 void next_slot();
 void follow_capture();
-void begin();
+void begin(bool follow_up = false);
 void interruption(bool off, unsigned mute_us);
 void truncation(unsigned cut_ms, unsigned received_ms, bool cancel);
 void fail(Fault reason);

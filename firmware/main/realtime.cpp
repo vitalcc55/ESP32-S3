@@ -52,10 +52,16 @@ R"(
           "type": "audio/pcm",
           "rate": 24000
         },
-        "voice": "marin"
+        "voice": "cedar"
       }
     },
     "tools": [
+      {
+        "type": "function",
+        "name": "end_conversation",
+        "description": "Завершить текущую беседу по намерению собеседника попрощаться или закончить общение. Не для цитат, пауз или смены задачи.",
+        "parameters": {"type":"object","properties":{},"additionalProperties":false}
+      },
       {
         "type": "function",
         "name": "speaker_volume",
@@ -63,6 +69,10 @@ R"(
         "parameters": {
           "type": "object",
           "properties": {
+            "end_after": {
+              "type": "boolean",
+              "description": "Только если одновременно просят завершить разговор после подтверждения громкости."
+            },
             "action": {
               "type": "string",
               "enum": [
@@ -103,6 +113,7 @@ constexpr EventBits_t progress = 256, discarding = 512;
 constexpr EventBits_t handoff = 1024, trimmed = 2048, result_received = 4096, terminal = 8192;
 constexpr EventBits_t response_bits = complete | tool | responding | trimmed | result_received | terminal;
 constexpr EventBits_t socket_bits = created | updated | failure | response_bits;
+constexpr EventBits_t input_stopped = 16384;
 constexpr unsigned renew_seconds = 50 * 60;
 EventGroupHandle_t events;
 TaskHandle_t worker;
@@ -135,6 +146,8 @@ char calls[12][128]{};
 size_t call_count{};
 int64_t interrupt_time{};
 bool output_safe{};
+bool end_after_volume{};
+bool conversation_ended{}; // Only the dialogue worker admits an action.
 
 bool valid_id(const char* value) {
     return *value && strlen(value) < 128 &&
@@ -182,6 +195,10 @@ EventBits_t handle(cJSON* obj) {
             ESP_LOGW(tag, "session instructions mismatch");
             return reject(Fault::protocol);
         }
+        const auto* audio = cJSON_GetObjectItemCaseSensitive(session, "audio");
+        const auto* output = cJSON_GetObjectItemCaseSensitive(audio, "output");
+        const auto* voice = field(output, "voice");
+        if (!strcmp(voice, "cedar") || !strcmp(voice, "marin")) ESP_LOGI(tag, "voice=%s", voice);
         return updated;
     }
     if (!strcmp(type, "error")) {
@@ -272,17 +289,21 @@ EventBits_t handle(cJSON* obj) {
             for (size_t i = 0; i < call_count; ++i)
                 if (!strcmp(calls[i], id)) return reject(Fault::tool);
             if (call_count == std::size(calls)) return reject(Fault::tool);
-            if (call_id[0] || strcmp(field(item, "name"), "speaker_volume") ||
-                !valid_id(id))
+            const auto* name = field(item, "name");
+            const bool end = !strcmp(name, "end_conversation");
+            if (call_id[0] || (!end && strcmp(name, "speaker_volume")) || !valid_id(id))
                 return reject(Fault::tool);
             auto* args = cJSON_Parse(field(item, "arguments"));
-            const char* value = field(args, "action");
-            const bool valid = cJSON_IsObject(args) && cJSON_GetArraySize(args) == 1 &&
-                               next_volume(12, value) >= 0;
+            const char* value = end ? "end" : field(args, "action");
+            const auto* after = cJSON_GetObjectItemCaseSensitive(args, "end_after");
+            const bool valid = cJSON_IsObject(args) && (end ? cJSON_GetArraySize(args) == 0 :
+                ((!after || cJSON_IsBool(after)) && cJSON_GetArraySize(args) == (after ? 2 : 1) &&
+                 next_volume(12, value) >= 0));
             if (valid) {
                 strcpy(call_id, id);
                 strcpy(calls[call_count++], id);
                 strcpy(action, value);
+                end_after_volume = cJSON_IsTrue(after);
                 pending = true;
             }
             cJSON_Delete(args);
@@ -374,7 +395,7 @@ bool request_response(esp_websocket_client_handle_t ws, bool confirmation) {
                                  : R"({"type":"response.create"})");
 }
 
-bool volume_result(esp_websocket_client_handle_t ws, bool cancelled, int64_t deadline = 0) {
+bool tool_result(esp_websocket_client_handle_t ws, bool cancelled, int64_t deadline = 0) {
     char output[64];
     if (cancelled) {
         strcpy(output, "cancelled before execution");
@@ -426,7 +447,7 @@ bool reconcile(esp_websocket_client_handle_t ws) {
         }
         if (!send(ws, trim, deadline) || !wait_for(trimmed, remaining_ms(deadline, 2800))) return false;
     }
-    if ((xEventGroupGetBits(events) & tool) && !volume_result(ws, true, deadline)) return false;
+    if ((xEventGroupGetBits(events) & tool) && !tool_result(ws, true, deadline)) return false;
     return esp_timer_get_time() < deadline;
 }
 
@@ -461,7 +482,16 @@ bool stream_reply(esp_websocket_client_handle_t ws) {
                 auto expected = Reply::playing;
                 if (!state.compare_exchange_strong(expected, Reply::waiting)) break;
             }
-            if (!volume_result(ws, false)) break;
+            if (!strcmp(action, "end")) {
+                // This is the final item. Closing the socket consumes the call
+                // without asking the model for another spoken confirmation.
+                conversation_ended = true;
+                trace::mark("conversation_end");
+                ok = true;
+                break;
+            }
+            if (!tool_result(ws, false)) break;
+            conversation_ended = end_after_volume;
             if (esp_ae_rate_cvt_reset(converter)) break;
             memset(answer, 0, received * 2);
             cursor = received = 0;
@@ -645,6 +675,11 @@ void run(void*) {
     esp_websocket_client_handle_t ws{};
     int64_t ready_at{};
     for (;;) {
+        if (xEventGroupGetBits(events) & input_stopped) {
+            close_session(ws);
+            vTaskDelete(nullptr);
+            return;
+        }
         if (!ws) {
             used = received = played = max_write_gap = 0;
             available = 0;
@@ -705,6 +740,7 @@ void run(void*) {
             continue;
         }
         bool ok = false;
+        conversation_ended = false;
         auto next = pending;
         for (;;) {
             if (!(next & discarding) && (!(next & recorded) || captured)) {
@@ -713,37 +749,66 @@ void run(void*) {
                 else if (!healthy(ws)) trace::fail(Fault::websocket);
                 else ok = exchange_audio(ws);
             }
-            if (state.load() != Reply::interrupted) break;
-            // Capture owns the new slot. Its flags survive retirement of A.
-            xEventGroupWaitBits(events, handoff, pdFALSE, pdTRUE, portMAX_DELAY);
-            const bool synced = healthy(ws) && reconcile(ws);
+            const bool interrupted = state.load() == Reply::interrupted;
+            if (interrupted) {
+                // Capture owns the new slot. Its flags survive retirement of A.
+                xEventGroupWaitBits(events, handoff, pdFALSE, pdTRUE, portMAX_DELAY);
+            } else {
+                if (ok && conversation_ended && end_after_volume) trace::mark("conversation_end");
+                if (!ok || conversation_ended || (xEventGroupGetBits(events) & input_stopped)) break;
+                if (!healthy(ws)) {
+                    trace::mark("session_lost");
+                    break;
+                }
+                // Reserve time for capture, upload and playback before the API limit.
+                if (esp_timer_get_time() - ready_at >= 57LL * 60 * 1000000 ||
+                    call_count == std::size(calls)) {
+                    trace::mark("session_limit");
+                    break;
+                }
+            }
+            const bool synced = !interrupted || (healthy(ws) && reconcile(ws));
             {
                 std::lock_guard lock(protocol);
                 xEventGroupClearBits(events, response_bits | handoff);
                 response = {};
                 memset(answer, 0, received * 2);
-                memset(inputs[1-front], 0, input_limit * 2);
+                if (interrupted) {
+                    memset(inputs[1-front], 0, input_limit * 2);
+                } else {
+                    memset(inputs[front], 0, stored_samples * 2);
+                    captured = stored_samples = 0;
+                    published = 0;
+                    xEventGroupClearBits(events, wake | progress | recorded | discarding);
+                }
                 trace::finish(played, max_write_gap);
-                trace::follow_capture();
+                if (interrupted) trace::follow_capture();
                 received = played = max_write_gap = 0;
                 available = 0;
                 call_id[0] = action[0] = 0;
             }
             ok = false;
-            state = Reply::waiting;
+            if (interrupted) {
+                conversation_ended = false;
+                state = Reply::waiting;
+            }
             if (!synced) {
                 trace::fail(Fault::context);
                 break;
             }
-            trace::mark("context_ready");
-            next = xEventGroupWaitBits(events, progress | recorded, pdFALSE, pdFALSE, portMAX_DELAY);
+            if (interrupted) trace::mark("context_ready");
+            else state = Reply::follow_up; // Release the clean slot to the microphone.
+            next = xEventGroupWaitBits(events, progress | recorded | input_stopped, pdFALSE, pdFALSE, portMAX_DELAY);
+            if (next & input_stopped) break;
         }
         close_session(ws);
         set_interactive_wifi(false);
         // Even after a send failure the microphone may still be writing.
-        xEventGroupWaitBits(events, recorded, pdFALSE, pdTRUE, portMAX_DELAY);
-        if (!ok && captured) trace::fail(online() ? Fault::transport : Fault::offline);
-        trace::finish(played, max_write_gap);
+        const auto final_bits = xEventGroupWaitBits(events, recorded | input_stopped, pdFALSE, pdFALSE, portMAX_DELAY);
+        if (final_bits & recorded) {
+            if (!ok && captured) trace::fail(online() ? Fault::transport : Fault::offline);
+            trace::finish(played, max_write_gap);
+        }
         memset(inputs[front], 0, stored_samples * 2);
         memset(answer, 0, received * 2);
         memset(converted, 0, scratch_samples * 2);
@@ -796,6 +861,8 @@ bool interrupt_reply() {
     trace::next_slot();
     return true;
 }
+void stop_dialogue_input() { if (worker) xEventGroupSetBits(events, input_stopped | failure); }
+bool session_failed() { return !online() || (xEventGroupGetBits(events) & failure); }
 void connection_lost() { xEventGroupSetBits(events, failure); }
 void prepare_turn() {
     if (!worker) return;
