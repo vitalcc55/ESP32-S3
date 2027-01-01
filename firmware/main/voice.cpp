@@ -1,0 +1,180 @@
+#include "board.hpp"
+#include "esp_afe_sr_models.h"
+#include "esp_check.h"
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "model_path.h"
+#include <algorithm>
+#include <atomic>
+#include <new>
+
+namespace diag {
+namespace {
+constexpr char tag[] = "voice";
+extern const uint8_t bundle[] asm("_binary_srmodels_bin_start");
+const esp_afe_sr_iface_t* api{};
+esp_afe_sr_data_t* pipeline{};
+std::atomic_bool stopped{};
+
+void feed(void* owner) {
+    const int count = api->get_feed_chunksize(pipeline);
+    auto* raw = new (std::nothrow) Frame[count];
+    auto* mmr = new (std::nothrow) int16_t[count * 3];
+    while (raw && mmr && !stopped.load()) {
+        if (read_frames({raw, static_cast<size_t>(count)}) != ESP_OK) break;
+        // ES7210 in 2 x 32-bit mode gives RMNM. AFE consumes MMR.
+        for (int i = 0; i < count; ++i) {
+            mmr[3*i] = raw[i][1];
+            mmr[3*i+1] = raw[i][3];
+            mmr[3*i+2] = raw[i][0];
+        }
+        if (api->feed(pipeline, mmr) <= 0) break;
+    }
+    stopped = true;
+    delete[] raw;
+    delete[] mmr;
+    xTaskNotifyGive(static_cast<TaskHandle_t>(owner));
+    vTaskDelete(nullptr);
+}
+
+enum class State { idle, armed, speaking, done };
+constexpr unsigned per_ms = sample_rate / 1000;
+
+class Turn {
+    State state = State::idle;
+    unsigned elapsed = 0;
+    unsigned quiet = 0;
+    bool separated = false;
+    // Keep only the onset for this local experiment. Never retain a full turn.
+    std::array<int16_t, 256 * per_ms> onset{};
+    size_t saved = 0;
+
+    esp_err_t transition(State next, uint32_t color, const char* event) {
+        ESP_LOGI(tag, "%s elapsed_ms=%u onset_samples=%u", event, elapsed / per_ms, unsigned(saved));
+        if (next != State::speaking) {
+            onset.fill(0);
+            saved = 0;
+        }
+        state = next;
+        elapsed = quiet = 0;
+        return show(color);
+    }
+
+public:
+    esp_err_t advance(const afe_fetch_result_t& frame) {
+        const unsigned samples = frame.data_size / sizeof(int16_t);
+        const bool speech = frame.vad_state == VAD_SPEECH;
+        elapsed += samples;
+        switch (state) {
+        case State::idle:
+            if (frame.wakeup_state == WAKENET_DETECTED) {
+                separated = !speech;
+                return transition(State::armed, 0x001010, "wake");
+            }
+            break;
+        case State::armed:
+            // The wake phrase itself can still occupy VAD's trailing window.
+            if (!speech) separated = true;
+            if (speech && separated) {
+                if (frame.vad_cache && frame.vad_cache_size > 0) {
+                    const size_t n = frame.vad_cache_size / sizeof(int16_t);
+                    saved = std::min({n, onset.size(), size_t(elapsed - samples)});
+                    std::copy_n(frame.vad_cache + n - saved, saved, onset.data());
+                }
+                const auto keep = std::min<size_t>(samples, onset.size() - saved);
+                std::copy_n(frame.data, keep, onset.data() + saved);
+                saved += keep;
+                return transition(State::speaking, 0x001000, "speech_start");
+            }
+            if (elapsed >= 6500 * per_ms) return transition(State::idle, 0x000004, "no_command");
+            break;
+        case State::speaking:
+            quiet = speech ? 0 : quiet + samples;
+            if (quiet >= 400 * per_ms || elapsed >= 15000 * per_ms) {
+                return transition(State::done, 0x101010, quiet ? "speech_end" : "speech_limit");
+            }
+            break;
+        case State::done:
+            if (elapsed >= 240 * per_ms) return transition(State::idle, 0x000004, "idle");
+            break;
+        }
+        return ESP_OK;
+    }
+};
+} // namespace
+
+esp_err_t listen(i2c_master_bus_handle_t bus) {
+    auto* models = srmodel_load(bundle);
+    if (!models) return ESP_ERR_NOT_FOUND;
+    auto* wake = esp_srmodel_filter(models, "wn10_ru_privetesp", nullptr);
+    auto* vad = esp_srmodel_filter(models, "vadnet", nullptr);
+    if (!wake || !vad) {
+        ESP_LOGE(tag, "missing wake or VAD model");
+        return ESP_ERR_NOT_FOUND;
+    }
+    ESP_LOGI(tag, "models=%s,%s", wake, vad);
+    // Nominal spacing for the Waveshare board, in metres.
+    static const plane_coord_t coords[] = {{-0.0175f, 0, 0}, {0.0175f, 0, 0}};
+    const afe_input_layout_t layout{"MMR", coords};
+    auto* cfg = afe_config_init_with_layout(&layout, models, AFE_TYPE_FAR_FIELD, AFE_MODE_HIGH_PERF);
+    if (!cfg) return ESP_ERR_NO_MEM;
+    cfg->wakenet_init = true;
+    cfg->wakenet_model_name = wake;
+    cfg->vad_init = true;
+    cfg->vad_model_name = vad;
+    cfg->vad_min_speech_ms = 128;
+    cfg->vad_min_noise_ms = 256;
+    cfg->vad_delay_ms = 224;
+    cfg->ns_init = true;
+    cfg->afe_ns_mode = AFE_NS_MODE_WEBRTC;
+    cfg->aec_init = true;
+    cfg->se_init = true;
+    cfg->afe_perferred_core = 1;
+    // Reserve internal DMA-capable memory for I2S and task stacks.
+    cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
+    api = esp_afe_handle_from_config(cfg);
+    if (api) pipeline = api->create_from_config(cfg);
+    afe_config_free(cfg);
+    if (!pipeline) return ESP_FAIL;
+    api->print_pipeline(pipeline);
+    const int chunk = api->get_feed_chunksize(pipeline);
+    if (chunk <= 0 || chunk > 1600 || api->get_feed_channel_num(pipeline) != 3 ||
+        api->get_samp_rate(pipeline) != 16000) return ESP_ERR_INVALID_SIZE;
+    ESP_RETURN_ON_ERROR(start_capture(bus), tag, "capture");
+    // Both feed and fetch perform DSP. Keep feed off the main task's core.
+    if (xTaskCreatePinnedToCore(feed, "mic", 8192, xTaskGetCurrentTaskHandle(), 8, nullptr, 1) != pdPASS) {
+        stop_capture();
+        return ESP_ERR_NO_MEM;
+    }
+    static Turn turn;
+    esp_err_t result = show(0x000004);
+    ESP_LOGI(tag, "ready MMR feed=%d fetch=%d", chunk, api->get_fetch_chunksize(pipeline));
+    unsigned processed = 0;
+    bool last_speech = false;
+    while (result == ESP_OK && !stopped.load()) {
+        const auto* frame = api->fetch(pipeline);
+        if (!frame || frame->ret_value != ESP_OK || !frame->data || frame->data_size <= 0) break;
+        processed += frame->data_size / sizeof(int16_t);
+        const bool speech = frame->vad_state == VAD_SPEECH;
+        if (last_speech != speech) {
+            ESP_LOGI(tag, "vad=%d level=%.1f", speech, frame->data_volume);
+            last_speech = speech;
+        }
+        result = turn.advance(*frame);
+        if (processed >= sample_rate * 15) {
+            processed -= sample_rate * 15;
+            ESP_LOGI(tag, "alive drops=%u internal=%zu psram=%zu stack=%u", dropped_blocks(),
+                     heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                     unsigned(uxTaskGetStackHighWaterMark(nullptr)));
+        }
+    }
+    stopped = true;
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    stop_capture();
+    api->destroy(pipeline);
+    esp_srmodel_deinit(models);
+    return ESP_FAIL;
+}
+} // namespace diag

@@ -1,0 +1,15 @@
+idf_component_register(SRCS "main.cpp" "audio.cpp" "voice.cpp"
+    PRIV_REQUIRES esp_driver_i2c esp_driver_gpio esp_driver_i2s esp_driver_rmt esp_psram spi_flash)
+target_compile_options(${COMPONENT_LIB} PRIVATE -std=c++20 -Wall -Wextra -Werror)
+
+# The factory partition table has no model partition. Keep both models inside
+# the OTA application so updating voice never touches XiaoZhi's assets.
+idf_component_get_property(sr_dir espressif__esp-sr COMPONENT_DIR)
+idf_build_get_property(out BUILD_DIR)
+idf_build_get_property(python PYTHON)
+set(bundle "${out}/srmodels/srmodels.bin")
+add_custom_command(OUTPUT "${bundle}"
+    COMMAND "${python}" "${sr_dir}/model/movemodel.py" -d1 "${SDKCONFIG}" -d2 "${sr_dir}" -d3 "${out}"
+    DEPENDS "${SDKCONFIG}" "${sr_dir}/model/movemodel.py" "${PROJECT_DIR}/dependencies.lock"
+    VERBATIM)
+target_add_binary_data(${COMPONENT_LIB} "${bundle}" BINARY ALIGN 16)
