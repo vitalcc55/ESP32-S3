@@ -1,19 +1,30 @@
 #pragma once
 #include <optional>
-#include <iterator>
 #include <string_view>
 
 namespace diag {
-// The wire spelling is also the bounded diagnostic label. The first ten
-// choices are absolute levels; all stored levels are measured in half steps.
-enum class VolumeAction { one, two, three, four, five, six, seven, eight, nine, ten,
-                          louder, quieter, get };
-inline constexpr const char* volume_actions[]{"1","2","3","4","5","6","7","8","9","10",
-                                             "louder","quieter","get"};
-static_assert(std::size(volume_actions) == int(VolumeAction::get) + 1);
+struct VolumeAction {
+    enum class Kind { set, louder, quieter, get };
+    Kind kind{Kind::get};
+    int level{}; // Absolute level 1–10, only for set.
+    friend constexpr bool operator==(const VolumeAction&, const VolumeAction&) = default;
+};
+
+// Advertised choices, parser and diagnostic spelling use the same contract.
+struct VolumeChoice { const char* text; VolumeAction action; };
+inline constexpr VolumeChoice volume_choices[]{
+    {"1", {VolumeAction::Kind::set, 1}}, {"2", {VolumeAction::Kind::set, 2}},
+    {"3", {VolumeAction::Kind::set, 3}}, {"4", {VolumeAction::Kind::set, 4}},
+    {"5", {VolumeAction::Kind::set, 5}}, {"6", {VolumeAction::Kind::set, 6}},
+    {"7", {VolumeAction::Kind::set, 7}}, {"8", {VolumeAction::Kind::set, 8}},
+    {"9", {VolumeAction::Kind::set, 9}}, {"10", {VolumeAction::Kind::set, 10}},
+    {"louder", {VolumeAction::Kind::louder}}, {"quieter", {VolumeAction::Kind::quieter}},
+    {"get", {VolumeAction::Kind::get}}
+};
+
 constexpr std::optional<VolumeAction> parse_volume_action(std::string_view text) {
-    for (size_t i = 0; i < std::size(volume_actions); ++i)
-        if (volume_actions[i] == text) return static_cast<VolumeAction>(i);
+    for (const auto& choice : volume_choices)
+        if (choice.text == text) return choice.action;
     return std::nullopt;
 }
 

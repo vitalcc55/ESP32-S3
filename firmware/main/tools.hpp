@@ -32,7 +32,7 @@ struct ExecutionContext {
     bool (*stopped)();
 };
 enum class Admission { run, interruptible, already_requested };
-struct Turn {
+struct TurnToolPolicy {
     bool begin_round();
     Admission admit(const Call& call);
     bool allows_another_round() const;

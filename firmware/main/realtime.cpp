@@ -398,7 +398,7 @@ bool deliver(esp_websocket_client_handle_t ws, const tools::Call& call, cJSON* o
     return true;
 }
 
-bool dispatch(esp_websocket_client_handle_t ws, tools::Turn& turn, const tools::ExecutionContext& context,
+bool dispatch(esp_websocket_client_handle_t ws, tools::TurnToolPolicy& turn, const tools::ExecutionContext& context,
               bool& interruptible_reply) {
     while (response.acknowledged_outputs < batch.count) {
         const auto& call = batch.items[response.acknowledged_outputs];
@@ -479,7 +479,7 @@ bool stream_reply(esp_websocket_client_handle_t ws, bool& conversation_ended) {
     }
     size_t cursor = 0;
     bool started = false, ok = false, interruptible_reply = false;
-    tools::Turn turn;
+    tools::TurnToolPolicy turn;
     int64_t last_write = 0;
     const auto deadline = esp_timer_get_time() + 80000000;
     const tools::ExecutionContext context{deadline, stop_tool};

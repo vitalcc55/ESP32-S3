@@ -1,7 +1,9 @@
 #include "tools.hpp"
 #include "diagnostics.hpp"
 #include "web_search.hpp"
+#include "esp_timer.h"
 #include <cstring>
+#include <iterator>
 
 namespace diag::tools {
 namespace {
@@ -81,7 +83,9 @@ cJSON* declarations() {
         }
         if (definition == &volume) {
             auto* action = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(params, "properties"), "action");
-            auto* choices = cJSON_CreateStringArray(volume_actions, std::size(volume_actions));
+            const char* labels[std::size(volume_choices)];
+            for (size_t i = 0; i < std::size(volume_choices); ++i) labels[i] = volume_choices[i].text;
+            auto* choices = cJSON_CreateStringArray(labels, std::size(labels));
             if (!cJSON_AddItemToObject(action, "enum", choices)) {
                 cJSON_Delete(choices);
                 cJSON_Delete(all);
@@ -105,13 +109,13 @@ bool Batch::append(const char* id, const char* name, const char* arguments) {
     return true;
 }
 
-bool Turn::begin_round() {
+bool TurnToolPolicy::begin_round() {
     if (!allows_another_round()) return false;
     ++rounds;
     return true;
 }
 
-Admission Turn::admit(const Call& call) {
+Admission TurnToolPolicy::admit(const Call& call) {
     if (std::holds_alternative<VolumeAction>(call.command)) {
         if (used_volume) return Admission::already_requested;
         used_volume = true;
@@ -124,7 +128,7 @@ Admission Turn::admit(const Call& call) {
     return std::holds_alternative<WebQuery>(call.command) ? Admission::interruptible : Admission::run;
 }
 
-bool Turn::allows_another_round() const {
+bool TurnToolPolicy::allows_another_round() const {
     return rounds < max_rounds && continuation == Continuation::allow_tools;
 }
 
@@ -140,15 +144,16 @@ Outcome execute(const Call& call, Admission admission, const ExecutionContext& c
         return answer ? Outcome{Result::confirmed, Json{answer}} : Outcome{Result::unverified};
     }
     if (auto* action = std::get_if<VolumeAction>(&call.command)) {
-        auto* result = cJSON_CreateObject();
-        auto* level = cJSON_AddNumberToObject(result, "level", 0);
-        if (!level) {
-            cJSON_Delete(result);
-            return {Result::unavailable}; // no action without storage for its confirmed outcome
-        }
+        Json result{cJSON_CreateObject()};
+        auto* level = cJSON_AddNumberToObject(result.get(), "level", 0);
+        if (!level) return {Result::unavailable}; // no action without storage for its confirmed outcome
+        // The turn may have expired while allocating the result.
+        if (context.stopped() || esp_timer_get_time() >= context.deadline_us)
+            return {Result::cancelled_before_start};
         const auto half_steps = apply_volume(*action);
+        if (half_steps < 0) return {Result::unavailable};
         cJSON_SetNumberValue(level, half_steps / 2.0);
-        return {Result::confirmed, Json{result}};
+        return {Result::confirmed, std::move(result)};
     }
     return {Result::unavailable};
 }

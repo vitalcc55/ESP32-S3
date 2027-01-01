@@ -30,14 +30,23 @@ void load_volume() {
 }
 
 int apply_volume(VolumeAction action) {
-    int next = level;
-    switch (action) {
-        case VolumeAction::get: break;
-        case VolumeAction::louder: next = std::min(int(level) + 1, 20); break;
-        case VolumeAction::quieter: next = std::max(int(level) - 1, 2); break;
-        default: next = 2 * (int(action) + 1); break; // absolute level 1–10
+    const char* spelling = nullptr;
+    for (const auto& choice : volume_choices) {
+        if (choice.action != action) continue;
+        spelling = choice.text;
+        break;
     }
-    trace::action(volume_actions[int(action)], level, next);
+    if (!spelling) return -1;
+
+    int next = -1;
+    switch (action.kind) {
+        case VolumeAction::Kind::set: next = 2 * action.level; break;
+        case VolumeAction::Kind::get: next = level; break;
+        case VolumeAction::Kind::louder: next = std::min(int(level) + 1, 20); break;
+        case VolumeAction::Kind::quieter: next = std::max(int(level) - 1, 2); break;
+    }
+    if (next < 2 || next > 20) return -1;
+    trace::action(spelling, level, next);
     if (next != level) {
         level = next;
         if (settings && (nvs_set_u8(settings, "half_steps", level) != ESP_OK ||
