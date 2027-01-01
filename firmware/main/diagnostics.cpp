@@ -1,4 +1,5 @@
 #include "diagnostics.hpp"
+#include "maintenance.hpp"
 #include "measurements.hpp"
 #include "esp_timer.h"
 #include "esp_log.h"
@@ -11,6 +12,7 @@
 namespace diag::trace {
 namespace {
 constexpr char tag[] = "turn";
+#define TURN_LOG(...) do { ESP_LOGI(tag, __VA_ARGS__); maintenance::event(tag, __VA_ARGS__); } while (0)
 constexpr const char* names[] = {
     "none", "no_command", "overrun", "unconfigured", "offline", "clock", "websocket",
     "transport", "timeout", "model", "protocol", "api", "audio_limit", "decode",
@@ -84,17 +86,17 @@ void begin(bool follow_up) {
 
 void mark(const char* stage) {
     auto& d = current();
-    ESP_LOGI(tag, "id=%u t=%u stage=%s", d.id, d.elapsed(), stage);
+    TURN_LOG("id=%u t=%u stage=%s", d.id, d.elapsed(), stage);
 }
 
 void interruption(bool off, unsigned mute_us) {
     auto& d = current();
-    ESP_LOGI(tag, "id=%u t=%u stage=mute pa_off=%d mute_us=%u", d.id, d.elapsed(), off, mute_us);
+    TURN_LOG("id=%u t=%u stage=mute pa_off=%d mute_us=%u", d.id, d.elapsed(), off, mute_us);
 }
 
 void truncation(unsigned cut_ms, unsigned received_ms, bool cancel) {
     auto& d = current();
-    ESP_LOGI(tag, "id=%u t=%u stage=trim cut_ms=%u received_ms=%u cancel=%d",
+    TURN_LOG("id=%u t=%u stage=trim cut_ms=%u received_ms=%u cancel=%d",
              d.id, d.elapsed(), cut_ms, received_ms, cancel);
 }
 
@@ -109,20 +111,20 @@ void capture(std::span<const int16_t> pcm, unsigned dma, unsigned queue, unsigne
     d.end_ms = d.elapsed();
     Level level{};
     for (auto v : pcm) level.add(v);
-    ESP_LOGI(tag, "id=%u t=%u stage=capture ms=%u rms=%.0f peak=%u clip=%u dma=%u queue=%u backlog=%u",
+    TURN_LOG("id=%u t=%u stage=capture ms=%u rms=%.0f peak=%u clip=%u dma=%u queue=%u backlog=%u",
              d.id, d.end_ms, unsigned(pcm.size()/16), level.rms(), level.peak, level.clipped, dma, queue, backlog);
 }
 
 void transcript(std::string_view text) {
     auto& d = current();
     d.heard = classify(text);
-    ESP_LOGI(tag, "id=%u t=%u stage=asr hint=%s", d.id, d.elapsed(), d.heard);
+    TURN_LOG("id=%u t=%u stage=asr hint=%s", d.id, d.elapsed(), d.heard);
 }
 
 void action(std::string_view validated, int from, int to) {
     auto& d = current();
     snprintf(d.selected, sizeof(d.selected), "%.*s", int(validated.size()), validated.data());
-    ESP_LOGI(tag, "id=%u t=%u stage=volume action=%s from=%.1f to=%.1f",
+    TURN_LOG("id=%u t=%u stage=volume action=%s from=%.1f to=%.1f",
              d.id, d.elapsed(), d.selected, from/2.0, to/2.0);
 }
 
@@ -135,7 +137,7 @@ void first_audio() {
 void playback(unsigned buffered, bool completed, float gain) {
     auto& d = current();
     if (!d.playback_ms) d.playback_ms = d.elapsed();
-    ESP_LOGI(tag, "id=%u t=%u stage=play buffered_ms=%u streaming=%d gain_db=%.1f",
+    TURN_LOG("id=%u t=%u stage=play buffered_ms=%u streaming=%d gain_db=%.1f",
              d.id, d.elapsed(), buffered/24, !completed, gain);
 }
 
@@ -143,7 +145,7 @@ void finish(unsigned output_samples, unsigned max_gap_ms) {
     auto& d = current();
     const auto error = d.fault.load();
     const auto after_end = [&d](unsigned t) { return t && d.end_ms ? int(t) - int(d.end_ms) : -1; };
-    ESP_LOGI(tag, "id=%u t=%u stage=end result=%s hint=%s action=%s first_ms=%d play_ms=%d audio_ms=%u max_write_gap_ms=%u min_ram=%zu",
+    TURN_LOG("id=%u t=%u stage=end result=%s hint=%s action=%s first_ms=%d play_ms=%d audio_ms=%u max_write_gap_ms=%u min_ram=%zu",
              d.id, d.elapsed(), error == Fault::none ? "ok" : names[unsigned(error)], d.heard, d.selected,
              after_end(d.first_ms), after_end(d.playback_ms), output_samples/16, max_gap_ms,
              heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));

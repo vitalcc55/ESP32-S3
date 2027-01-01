@@ -1,4 +1,5 @@
 /.env.local
+/.speaker-ota.key
 /.references/
 /.tmp/.codex/
 /backups/

@@ -1,3 +1,4 @@
+#include "maintenance.hpp"
 #include "esp_check.h"
 #include "esp_flash.h"
 #include "esp_rom_crc.h"
@@ -24,10 +25,12 @@ void changed(void*, esp_event_base_t base, int32_t id, void*) {
         if (!esp_sntp_enabled()) esp_sntp_init();
         else esp_sntp_restart();
         connected = true;
+        maintenance::event(tag, "online");
         ESP_LOGI(tag, "online");
     } else {
         connected = false;
         connection_lost();
+        maintenance::event(tag, "offline retry");
         ESP_LOGW(tag, "offline; retry");
     }
 }

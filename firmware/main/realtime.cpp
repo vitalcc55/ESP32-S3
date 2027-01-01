@@ -1,3 +1,4 @@
+#include "maintenance.hpp"
 #include "realtime.hpp"
 #include "diagnostics.hpp"
 #include "volume.hpp"
@@ -322,6 +323,8 @@ void on_event(void*, esp_event_base_t, int32_t id, void* arg) {
         if (!(xEventGroupGetBits(events) & (complete | failure))) {
             if (id == WEBSOCKET_EVENT_ERROR && arg) {
                 const auto& err = static_cast<esp_websocket_event_data_t*>(arg)->error_handle;
+                maintenance::event(tag, "http=%d tls=%d socket=%d", err.esp_ws_handshake_status_code,
+                                   int(err.esp_tls_last_esp_err), err.esp_transport_sock_errno);
                 ESP_LOGW(tag, "http=%d tls=%d socket=%d", err.esp_ws_handshake_status_code,
                          int(err.esp_tls_last_esp_err), err.esp_transport_sock_errno);
             }
@@ -661,6 +664,7 @@ esp_websocket_client_handle_t connect_session() {
         close_session(ws);
         return nullptr;
     }
+    maintenance::event(tag, "session ready setup_ms=%u", unsigned((esp_timer_get_time() - start) / 1000));
     ESP_LOGI(tag, "session ready setup_ms=%u", unsigned((esp_timer_get_time() - start) / 1000));
     return ws;
 }
@@ -840,6 +844,8 @@ esp_err_t start_dialogue() {
         ESP_LOGW(tag, "local mode; check provisioning");
         return ESP_OK;
     }
+    const auto service = maintenance::start();
+    if (service != ESP_OK) ESP_LOGW(tag, "maintenance unavailable: %s", esp_err_to_name(service));
     return xTaskCreate(run, "dialogue", 12288, nullptr, 3, &worker) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
 

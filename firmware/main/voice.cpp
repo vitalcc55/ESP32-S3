@@ -1,4 +1,5 @@
 #include "board.hpp"
+#include "maintenance.hpp"
 #include "diagnostics.hpp"
 #include "realtime.hpp"
 #include "esp_afe_sr_models.h"
@@ -80,7 +81,10 @@ class Turn {
 
     esp_err_t transition(State next, uint32_t color, const char* event) {
         if (next != State::armed && next != State::follow_up && next != State::cancelling) trace::mark(event);
-        if (next == State::idle) saved = 0;
+        if (next == State::idle) {
+            saved = 0;
+            maintenance::leave_dialogue();
+        }
         state = next;
         elapsed = quiet = 0;
         const auto result = show(color);
@@ -117,6 +121,7 @@ public:
         const bool speech = frame.vad_state == VAD_SPEECH;
         const bool answering = state == State::playing || state == State::waiting || state == State::done;
         if (frame.wakeup_state == WAKENET_DETECTED && (state == State::idle || answering)) {
+            if (state == State::idle && !maintenance::enter_dialogue()) return ESP_OK;
             const unsigned dma_at_wake = dropped_blocks();
             const unsigned queue_at_wake = queue_drops;
             // The fetched frame remains valid until the next AFE fetch.
@@ -354,10 +359,15 @@ esp_err_t listen(i2c_master_bus_handle_t bus) {
             result = show(0x080008);
         }
 #else
+        maintenance::heartbeat(capture_drops());
         result = turn.advance(*frame);
 #endif
         if (processed >= sample_rate * 15) {
             processed -= sample_rate * 15;
+            maintenance::event(tag, "alive drops=%u queued=%u internal=%u psram=%u", capture_drops(),
+                               unsigned(uxQueueMessagesWaiting(mic_blocks)),
+                               unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                               unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
             ESP_LOGI(tag, "alive drops=%u queued=%u internal=%zu psram=%zu stack=%u", capture_drops(),
                      unsigned(uxQueueMessagesWaiting(mic_blocks)),
                      heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),

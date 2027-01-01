@@ -1,4 +1,5 @@
 #include "board.hpp"
+#include "maintenance.hpp"
 #include "measurements.hpp"
 #include "driver/gpio.h"
 #include "driver/rmt_tx.h"
@@ -112,6 +113,7 @@ esp_err_t amplifier(bool enabled) {
 }
 
 void run() {
+    maintenance::boot();
     status();
     i2c_master_bus_handle_t bus{};
     bool audio_present{};

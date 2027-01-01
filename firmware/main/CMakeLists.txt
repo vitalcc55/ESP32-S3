@@ -1,7 +1,11 @@
-idf_component_register(SRCS "main.cpp" "audio.cpp" "voice.cpp" "network.cpp" "realtime.cpp" "volume.cpp" "diagnostics.cpp"
+idf_component_register(SRCS "maintenance.cpp" "main.cpp" "audio.cpp" "voice.cpp" "network.cpp" "realtime.cpp" "volume.cpp" "diagnostics.cpp"
     EMBED_TXTFILES "speaker.md"
     PRIV_REQUIRES esp_driver_i2c esp_driver_gpio esp_driver_i2s esp_driver_rmt esp_psram spi_flash
-                  esp_wifi esp_event esp_netif mbedtls esp_timer nvs_flash esp_partition)
+                  esp_wifi esp_event esp_netif mbedtls esp_timer nvs_flash esp_partition
+                  app_update bootloader_support esp-tls lwip)
+if(NOT CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE OR NOT CONFIG_ESP_TLS_PSK_VERIFICATION)
+    message(FATAL_ERROR "Use a fresh SDKCONFIG with rollback and ESP-TLS PSK enabled")
+endif()
 target_compile_options(${COMPONENT_LIB} PRIVATE -std=c++20 -Wall -Wextra -Werror)
 option(SPEAKER_TRACE_ASR "Request separately billed input transcription for diagnostic hints" OFF)
 option(SPEAKER_WAKE_TEST "Run only local wake detection without networking" OFF)
