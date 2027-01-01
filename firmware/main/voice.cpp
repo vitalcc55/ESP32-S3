@@ -239,7 +239,7 @@ public:
                 follow_up_deadline = esp_timer_get_time() + 2000000;
                 return transition(State::follow_up, 0x090010, "follow_up");
             case Reply::interrupted:
-            case Reply::searching:
+            case Reply::interruptible_operation:
             case Reply::waiting: break;
             case Reply::playing:
                 if (state != State::playing) return transition(State::playing, 0x001020, "playing");

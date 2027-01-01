@@ -159,10 +159,11 @@ void perform(void*) {
 }
 } // namespace
 
-cJSON* search(const char* key, const char* query, bool (*stop)()) {
+cJSON* search(const char* key, const char* query, bool (*stop)(), int64_t turn_deadline_us) {
     if (phase != Phase::idle || stop()) return nullptr;
     const auto start = esp_timer_get_time();
-    deadline = start + budget_us;
+    deadline = std::min(start + budget_us, turn_deadline_us);
+    if (start >= deadline) return nullptr;
     api_key = key;
     char input[580];
     time_t now = time(nullptr);
@@ -186,11 +187,11 @@ cJSON* search(const char* key, const char* query, bool (*stop)()) {
     const bool abandoned = phase.compare_exchange_strong(running, Phase::cancelled);
     const auto elapsed = (esp_timer_get_time() - start) / 1000;
     maintenance::event("search", "ms=%u result=%s", unsigned(elapsed),
-                       stop() ? "cancelled" : elapsed >= 20000 ? "timeout" :
+                       stop() ? "cancelled" : esp_timer_get_time() >= deadline ? "timeout" :
                        !abandoned && result ? "ok" : "unverified");
     if (abandoned) return nullptr;
     auto* answer = result;
-    if (elapsed >= 20000 || stop()) {
+    if (esp_timer_get_time() >= deadline || stop()) {
         cJSON_Delete(answer);
         answer = nullptr;
     }

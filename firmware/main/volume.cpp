@@ -1,4 +1,5 @@
 #include "volume.hpp"
+#include <algorithm>
 #include "diagnostics.hpp"
 #include "esp_log.h"
 #include "esp_partition.h"
@@ -28,10 +29,15 @@ void load_volume() {
     ESP_LOGI(label, "level=%.1f", level / 2.0);
 }
 
-int apply_volume(std::string_view action) {
-    const auto next = next_volume(level, action);
-    if (next < 0) return -1;
-    trace::action(action, level, next);
+int apply_volume(VolumeAction action) {
+    int next = level;
+    switch (action) {
+        case VolumeAction::get: break;
+        case VolumeAction::louder: next = std::min(int(level) + 1, 20); break;
+        case VolumeAction::quieter: next = std::max(int(level) - 1, 2); break;
+        default: next = 2 * (int(action) + 1); break; // absolute level 1–10
+    }
+    trace::action(volume_actions[int(action)], level, next);
     if (next != level) {
         level = next;
         if (settings && (nvs_set_u8(settings, "half_steps", level) != ESP_OK ||

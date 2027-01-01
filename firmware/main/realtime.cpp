@@ -56,56 +56,7 @@ R"(
         },
         "voice": "cedar"
       }
-    },
-    "tools": [
-      {
-        "type":"function","name":"search_web",
-        "description":"Проверить актуальные факты в интернете. Один самостоятельный поисковый запрос на реплику. Дождись результата и назови источник.",
-        "parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}
-      },
-      {
-        "type": "function",
-        "name": "end_conversation",
-        "description": "Завершить текущую беседу по намерению собеседника попрощаться или закончить общение. Не для цитат, пауз или смены задачи.",
-        "parameters": {"type":"object","properties":{},"additionalProperties":false}
-      },
-      {
-        "type": "function",
-        "name": "speaker_volume",
-        "description": "Уровень громкости этой колонки. Число задаёт уровень. louder и quieter изменяют на полшага. get запрашивает уровень.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "end_after": {
-              "type": "boolean",
-              "description": "Только если одновременно просят завершить разговор после подтверждения громкости."
-            },
-            "action": {
-              "type": "string",
-              "enum": [
-                "1",
-                "2",
-                "3",
-                "4",
-                "5",
-                "6",
-                "7",
-                "8",
-                "9",
-                "10",
-                "louder",
-                "quieter",
-                "get"
-              ]
-            }
-          },
-          "required": [
-            "action"
-          ],
-          "additionalProperties": false
-        }
-      }
-    ]
+    }
   }
 })";
 constexpr size_t input_limit = 16 * 16000, output_limit = 60 * 24000;
@@ -155,8 +106,6 @@ char calls[12][128]{};
 size_t call_count{};
 int64_t interrupt_time{};
 bool output_safe{}, playback_started{};
-bool end_after_volume{};
-bool conversation_ended{}; // Only the dialogue worker admits an action.
 
 bool valid_id(const char* value) {
     return *value && strlen(value) < 128 &&
@@ -382,7 +331,10 @@ bool send(esp_websocket_client_handle_t ws, const char* text, int64_t deadline =
 bool configure_session(esp_websocket_client_handle_t ws) {
     auto* config = cJSON_Parse(update);
     auto* session = cJSON_GetObjectItemCaseSensitive(config, "session");
-    auto* json = session && cJSON_AddStringToObject(session, "instructions", instructions)
+    auto* declared = tools::declarations();
+    const bool added = declared && cJSON_AddItemToObject(session, "tools", declared);
+    if (!added) cJSON_Delete(declared);
+    auto* json = added && cJSON_AddStringToObject(session, "instructions", instructions)
                      ? cJSON_PrintUnformatted(config) : nullptr;
     cJSON_Delete(config);
     const bool ok = json && send(ws, json);
@@ -448,42 +400,23 @@ bool deliver(esp_websocket_client_handle_t ws, const tools::Call& call, cJSON* o
     return true;
 }
 
-bool dispatch(esp_websocket_client_handle_t ws, bool& searched, bool& volume_used, int64_t deadline) {
-    using tools::Kind;
+bool dispatch(esp_websocket_client_handle_t ws, tools::Turn& turn, const tools::ExecutionContext& context,
+              bool& interruptible_reply) {
     while (batch.delivered < batch.count) {
         const auto& call = batch.items[batch.delivered];
-        if (stop_tool()) return false;
-        if (call.kind == Kind::end) {
-            conversation_ended = true;
-            trace::mark("conversation_end");
-            return true;
+        if (context.stopped() || !remaining_ms(context.deadline_us, 1)) return false;
+        const auto admission = turn.admit(call);
+        if (admission == tools::Admission::interruptible) {
+            auto expected = Reply::waiting;
+            if (!state.compare_exchange_strong(expected, Reply::interruptible_operation)) return false;
+            interruptible_reply = true;
         }
-        const bool search = call.kind == Kind::search;
-        cJSON* output;
-        if ((search && searched) || (!search && volume_used)) {
-            output = cJSON_Parse(R"({"error":"already_requested"})");
-        } else {
-            if (search) {
-                searched = true;
-                trace::mark("search_start");
-                state = Reply::searching;
-            } else {
-                volume_used = true;
-                conversation_ended = end_after_volume = call.end_after;
-            }
-            output = tools::execute(call, key, stop_tool);
-            if (search) {
-                if (stop_tool()) {
-                    cJSON_Delete(output);
-                    return false;
-                }
-                trace::mark(output && cJSON_GetObjectItemCaseSensitive(output, "parts")
-                            ? "search_ok" : "search_failed");
-            }
-        }
-        if (!deliver(ws, call, output, deadline) || stop_tool()) return false;
-        if (search && batch.delivered < batch.count) {
-            auto expected = Reply::searching;
+        auto outcome = tools::execute(call, admission, context, key);
+        if (outcome.result == tools::Result::finish) return true;
+        // An interrupt after execution cannot turn a confirmed effect into "cancelled".
+        if (!deliver(ws, call, std::move(outcome).take_output(), context.deadline_us) || context.stopped()) return false;
+        if (admission == tools::Admission::interruptible && batch.delivered < batch.count) {
+            auto expected = Reply::interruptible_operation;
             if (!state.compare_exchange_strong(expected, Reply::waiting)) return false;
         }
     }
@@ -535,7 +468,7 @@ bool reconcile(esp_websocket_client_handle_t ws) {
     return esp_timer_get_time() < deadline;
 }
 
-bool stream_reply(esp_websocket_client_handle_t ws) {
+bool stream_reply(esp_websocket_client_handle_t ws, bool& conversation_ended) {
     // Single producer appends to PSRAM. Only the worker touches I2S and
     // the stateful resampler. 40 ms maps to two complete DMA descriptors.
     constexpr size_t block = 960;
@@ -547,16 +480,20 @@ bool stream_reply(esp_websocket_client_handle_t ws) {
         return false;
     }
     size_t cursor = 0;
-    bool started = false, ok = false, searched = false, volume_used = false;
-    unsigned rounds = 0;
+    bool started = false, ok = false, interruptible_reply = false;
+    tools::Turn turn;
     int64_t last_write = 0;
     const auto deadline = esp_timer_get_time() + 80000000;
+    const tools::ExecutionContext context{deadline, stop_tool};
     while (esp_timer_get_time() < deadline) {
         const auto bits = xEventGroupGetBits(events);
         if ((bits & failure) && !(bits & complete)) break;
         if (state.load() == Reply::interrupted) break;
         if ((bits & tool) && cursor == available.load()) {
-            if (++rounds > 2) break;
+            if (!turn.begin_round()) {
+                trace::fail(Fault::tool);
+                break;
+            }
             // Finish any spoken preamble before changing the DAC gain.
             if (started) {
                 started = false;
@@ -568,8 +505,8 @@ bool stream_reply(esp_websocket_client_handle_t ws) {
                 auto expected = Reply::playing;
                 if (!state.compare_exchange_strong(expected, Reply::waiting)) break;
             }
-            if (!dispatch(ws, searched, volume_used, deadline)) break;
-            if (conversation_ended && !end_after_volume) {
+            if (!dispatch(ws, turn, context, interruptible_reply)) break;
+            if (turn.continuation == tools::Continuation::finish_now) {
                 ok = true;
                 break;
             }
@@ -578,13 +515,14 @@ bool stream_reply(esp_websocket_client_handle_t ws) {
                 trace::fail(Fault::resample);
                 break;
             }
-            if (searched && state.load() == Reply::waiting) state = Reply::searching;
+            if (interruptible_reply) {
+                auto expected = Reply::waiting;
+                state.compare_exchange_strong(expected, Reply::interruptible_operation);
+            }
             memset(answer, 0, received * 2);
             cursor = received = 0;
             available = 0;
-            // Never authorize further actions based on untrusted web content.
-            if (!request_response(ws, searched || rounds == 2 || conversation_ended ||
-                                  call_count == std::size(calls))) break;
+            if (!request_response(ws, !turn.allows_another_round() || call_count == std::size(calls))) break;
             continue;
         }
         const bool done = bits & (complete | tool);
@@ -611,7 +549,7 @@ bool stream_reply(esp_websocket_client_handle_t ws) {
                 trace::fail(Fault::playback);
                 break;
             }
-            auto before = searched ? Reply::searching : Reply::waiting;
+            auto before = interruptible_reply ? Reply::interruptible_operation : Reply::waiting;
             if (!state.compare_exchange_strong(before, Reply::playing)) break;
             playback_started = true;
             trace::playback(left, done, gain_db());
@@ -633,11 +571,16 @@ bool stream_reply(esp_websocket_client_handle_t ws) {
     }
     auto expected = Reply::playing;
     state.compare_exchange_strong(expected, Reply::waiting);
-    expected = Reply::searching;
+    expected = Reply::interruptible_operation;
     state.compare_exchange_strong(expected, Reply::waiting);
     if (state.load() == Reply::interrupted) {
         esp_ae_rate_cvt_close(converter);
         return false;
+    }
+    if (ok && (turn.continuation == tools::Continuation::finish_now ||
+               turn.continuation == tools::Continuation::finish_after_answer)) {
+        conversation_ended = true;
+        trace::mark("conversation_end");
     }
     if (!ok && esp_timer_get_time() >= deadline) trace::fail(Fault::timeout);
     esp_ae_rate_cvt_close(converter);
@@ -711,13 +654,12 @@ bool upload_audio(esp_websocket_client_handle_t ws) {
     return ok;
 }
 
-bool exchange_audio(esp_websocket_client_handle_t ws) {
+bool exchange_audio(esp_websocket_client_handle_t ws, bool& conversation_ended) {
     if (!upload_audio(ws)) return false;
     xEventGroupSetBits(events, responding);
     if (!send(ws, R"({"type":"input_audio_buffer.commit"})")) return false;
     trace::mark("commit");
-    end_after_volume = false;
-    return request_response(ws, false) && stream_reply(ws);
+    return request_response(ws, false) && stream_reply(ws, conversation_ended);
 }
 
 void close_session(esp_websocket_client_handle_t& ws) {
@@ -840,21 +782,20 @@ void run(void*) {
             continue;
         }
         bool ok = false;
-        conversation_ended = false;
         auto next = pending;
         for (;;) {
+            bool conversation_ended = false;
             if (!(next & discarding) && (!(next & recorded) || captured)) {
                 if (!online()) trace::fail(Fault::offline);
                 else if (time(nullptr) < 1735689600) trace::fail(Fault::clock);
                 else if (!healthy(ws)) trace::fail(Fault::websocket);
-                else ok = exchange_audio(ws);
+                else ok = exchange_audio(ws, conversation_ended);
             }
             const bool interrupted = state.load() == Reply::interrupted;
             if (interrupted) {
                 // Capture owns the new slot. Its flags survive retirement of A.
                 xEventGroupWaitBits(events, handoff, pdFALSE, pdTRUE, portMAX_DELAY);
             } else {
-                if (ok && conversation_ended && end_after_volume) trace::mark("conversation_end");
                 if (!ok || conversation_ended || (xEventGroupGetBits(events) & input_stopped)) break;
                 if (!healthy(ws)) {
                     trace::mark("session_lost");
@@ -889,7 +830,6 @@ void run(void*) {
             }
             ok = false;
             if (interrupted) {
-                conversation_ended = false;
                 state = Reply::waiting;
             }
             if (!synced) {
@@ -953,10 +893,10 @@ Reply reply_state() {
 
 bool interrupt_reply() {
     auto expected = state.load();
-    if (expected != Reply::playing && expected != Reply::searching) return false;
+    if (expected != Reply::playing && expected != Reply::interruptible_operation) return false;
     if (!state.compare_exchange_strong(expected, Reply::interrupted)) return false;
     interrupt_time = esp_timer_get_time();
-    output_safe = expected == Reply::searching || silence_playback() == ESP_OK;
+    output_safe = expected == Reply::interruptible_operation || silence_playback() == ESP_OK;
     trace::interruption(output_safe, esp_timer_get_time() - interrupt_time);
     trace::fail(output_safe ? Fault::interrupted : Fault::playback);
     xEventGroupClearBits(events, wake | progress | recorded | discarding);
