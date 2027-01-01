@@ -136,20 +136,31 @@ Outcome execute(const Call& call, Admission admission, const ExecutionContext& c
                 const char* web_api_key) {
     if (context.stopped()) return {Result::cancelled_before_start};
     if (admission == Admission::already_requested) return {Result::already_requested};
-    if (std::holds_alternative<EndConversation>(call.command)) return {Result::finish};
     if (auto* query = std::get_if<WebQuery>(&call.command)) {
         trace::mark("search_start");
-        auto* answer = web::search(web_api_key, query->text, context.stopped, context.deadline_us);
-        trace::mark(answer ? "search_ok" : "search_failed");
-        return answer ? Outcome{Result::confirmed, Json{answer}} : Outcome{Result::unverified};
+        const auto outcome = web::search(web_api_key, query->text, context.stopped, context.deadline_us);
+        switch (outcome.status) {
+            case web::Status::confirmed:
+                trace::mark("search_ok");
+                return {Result::confirmed, Json{outcome.answer}};
+            case web::Status::unverified:
+                trace::mark("search_failed");
+                return {Result::unverified};
+            case web::Status::cancelled:
+                trace::mark("search_cancelled");
+                return {Result::cancelled};
+            case web::Status::timeout:
+                trace::mark("search_timeout");
+                return {Result::timeout};
+        }
     }
     if (auto* action = std::get_if<VolumeAction>(&call.command)) {
         Json result{cJSON_CreateObject()};
         auto* level = cJSON_AddNumberToObject(result.get(), "level", 0);
         if (!level) return {Result::unavailable}; // no action without storage for its confirmed outcome
         // The turn may have expired while allocating the result.
-        if (context.stopped() || esp_timer_get_time() >= context.deadline_us)
-            return {Result::cancelled_before_start};
+        if (context.stopped()) return {Result::cancelled_before_start};
+        if (esp_timer_get_time() >= context.deadline_us) return {Result::timeout};
         const auto half_steps = apply_volume(*action);
         if (half_steps < 0) return {Result::unavailable};
         cJSON_SetNumberValue(level, half_steps / 2.0);
@@ -163,9 +174,10 @@ cJSON* Outcome::take_output() && {
         case Result::confirmed: return data.release();
         case Result::already_requested: return cJSON_Parse(R"({"error":"already_requested"})");
         case Result::unverified: return cJSON_Parse(R"({"error":"unverified"})");
-        case Result::cancelled_before_start: return cJSON_Parse(R"({"error":"cancelled"})");
-        case Result::unavailable:
-        case Result::finish: return nullptr;
+        case Result::cancelled_before_start:
+        case Result::cancelled: return cJSON_Parse(R"({"error":"cancelled"})");
+        case Result::timeout: return cJSON_Parse(R"({"error":"timeout"})");
+        case Result::unavailable: return nullptr;
     }
     return nullptr;
 }

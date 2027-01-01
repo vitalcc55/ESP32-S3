@@ -43,7 +43,7 @@ private:
     bool used_volume{}, used_search{};
 };
 
-enum class Result { confirmed, already_requested, unverified, cancelled_before_start, finish, unavailable };
+enum class Result { confirmed, already_requested, unverified, cancelled_before_start, cancelled, timeout, unavailable };
 struct DeleteJson { void operator()(cJSON* value) const { cJSON_Delete(value); } };
 using Json = std::unique_ptr<cJSON, DeleteJson>;
 struct Outcome {

@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <optional>
 #include <string_view>
 
 namespace diag::web {
@@ -90,9 +91,27 @@ enum class Phase { idle, running, cancelled, done };
 std::atomic<Phase> phase{Phase::idle};
 const char* api_key;
 char* payload;
-cJSON* result;
+Result worker_result;
 int64_t deadline;
 bool active() { return phase.load() == Phase::running && esp_timer_get_time() < deadline; }
+
+// Capture the reason before attempting to cancel. A completed worker can
+// still win the race and publish its own result.
+std::optional<Status> stop_reason(bool (*stop)(), int64_t expires_at) {
+    if (stop()) return Status::cancelled;
+    if (esp_timer_get_time() >= expires_at) return Status::timeout;
+    return std::nullopt;
+}
+
+const char* status_name(Status status) {
+    switch (status) {
+        case Status::confirmed: return "ok";
+        case Status::unverified: return "unverified";
+        case Status::cancelled: return "cancelled";
+        case Status::timeout: return "timeout";
+    }
+    return "unverified";
+}
 
 bool transfer(esp_http_client_handle_t client, char* body, int& size) {
     char bearer[272];
@@ -143,57 +162,72 @@ void perform(void*) {
     if (client) esp_http_client_cleanup(client);
     cJSON_free(payload);
     auto* root = ok ? cJSON_ParseWithOpts(body, nullptr, true) : nullptr;
-    result = extract(root);
+    auto* answer = extract(root);
+    const auto no_answer = esp_timer_get_time() >= deadline ? Status::timeout : Status::unverified;
+    worker_result = {answer ? Status::confirmed : no_answer, answer};
     cJSON_Delete(root);
     free(body);
     maintenance::event("search", "http=%d bytes=%d cited=%d internal=%u psram=%u stack=%u",
-                       status, size, int(result != nullptr), unsigned(ram),
+                       status, size, int(answer != nullptr), unsigned(ram),
                        unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
                        unsigned(uxTaskGetStackHighWaterMark(nullptr)));
     auto running = Phase::running;
     if (!phase.compare_exchange_strong(running, Phase::done)) {
-        cJSON_Delete(result);
+        cJSON_Delete(worker_result.answer);
+        worker_result = {};
         phase = Phase::idle;
     }
     vTaskDelete(nullptr);
 }
 } // namespace
 
-cJSON* search(const char* key, const char* query, bool (*stop)(), int64_t turn_deadline_us) {
-    if (phase != Phase::idle || stop()) return nullptr;
+Result search(const char* key, const char* query, bool (*stop)(), int64_t turn_deadline_us) {
     const auto start = esp_timer_get_time();
-    deadline = std::min(start + budget_us, turn_deadline_us);
-    if (start >= deadline) return nullptr;
+    const auto expires_at = std::min(start + budget_us, turn_deadline_us);
+    const auto report = [start](Result outcome) {
+        maintenance::event("search", "ms=%u result=%s",
+                           unsigned((esp_timer_get_time() - start) / 1000), status_name(outcome.status));
+        return outcome;
+    };
+    if (const auto reason = stop_reason(stop, expires_at)) return report({*reason});
+    if (phase != Phase::idle) return report({Status::unverified});
+    deadline = expires_at;
     api_key = key;
     char input[580];
     time_t now = time(nullptr);
     tm utc{};
     gmtime_r(&now, &utc);
     const auto prefix = strftime(input, sizeof(input), "UTC %Y-%m-%d %H:%M. ", &utc);
-    if (prefix + strlen(query) >= sizeof(input)) return nullptr;
+    if (prefix + strlen(query) >= sizeof(input)) return report({Status::unverified});
     strcpy(input + prefix, query);
     auto* request = cJSON_Parse(config);
     payload = cJSON_AddStringToObject(request, "input", input) ? cJSON_PrintUnformatted(request) : nullptr;
     cJSON_Delete(request);
-    if (!payload) return nullptr;
+    if (!payload) return report({Status::unverified});
+    if (const auto reason = stop_reason(stop, expires_at)) {
+        cJSON_free(payload);
+        return report({*reason});
+    }
     phase = Phase::running;
     if (xTaskCreate(perform, "search", 10240, nullptr, 3, nullptr) != pdPASS) {
         cJSON_free(payload);
         phase = Phase::idle;
-        return nullptr;
+        return report({Status::unverified});
     }
-    while (active() && !stop()) vTaskDelay(pdMS_TO_TICKS(20));
-    auto running = Phase::running;
-    const bool abandoned = phase.compare_exchange_strong(running, Phase::cancelled);
-    const auto elapsed = (esp_timer_get_time() - start) / 1000;
-    maintenance::event("search", "ms=%u result=%s", unsigned(elapsed),
-                       abandoned ? (stop() ? "cancelled" : "timeout") :
-                       result ? "ok" : "unverified");
-    if (abandoned) return nullptr; // worker owns cleanup; don't wait for an old search
+    while (phase == Phase::running) {
+        if (const auto reason = stop_reason(stop, expires_at)) {
+            auto running = Phase::running;
+            if (phase.compare_exchange_strong(running, Phase::cancelled))
+                return report({*reason}); // Worker owns cleanup; don't wait for it.
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
     // Completion won the race. Keep its actual result for the old call's ACK;
     // the dialogue worker independently suppresses speech after interruption.
-    auto* answer = result;
+    const auto outcome = worker_result;
+    worker_result = {};
     phase = Phase::idle;
-    return answer;
+    return report(outcome);
 }
 } // namespace diag::web
