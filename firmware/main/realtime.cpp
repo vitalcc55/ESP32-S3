@@ -296,8 +296,8 @@ void on_event(void*, esp_event_base_t, int32_t id, void* arg) {
 }
 
 bool wait_for(EventBits_t bit, unsigned timeout) {
-    const auto bits = xEventGroupWaitBits(events, bit | failure, pdFALSE, pdFALSE, pdMS_TO_TICKS(timeout));
-    if (!(bits & (bit | failure))) {
+    const auto bits = xEventGroupWaitBits(events, bit | failure | input_stopped, pdFALSE, pdFALSE, pdMS_TO_TICKS(timeout));
+    if (!(bits & (bit | failure | input_stopped))) {
         if (bit == result_received) {
             trace::mark("output_ack_timeout");
             reject(Fault::context);
@@ -305,7 +305,7 @@ bool wait_for(EventBits_t bit, unsigned timeout) {
             ESP_LOGW(tag, "event timeout stage=%u", unsigned(bit));
         }
     }
-    return (bits & bit) && !(bits & failure);
+    return (bits & bit) && !(bits & (failure | input_stopped));
 }
 
 unsigned remaining_ms(int64_t deadline, unsigned limit) {
@@ -321,7 +321,7 @@ bool send(esp_websocket_client_handle_t ws, const char* text, int64_t deadline =
         return false;
     }
     const auto len = int(strlen(text));
-    const bool ok = online() && !(xEventGroupGetBits(events) & (failure | discarding)) &&
+    const bool ok = online() && !(xEventGroupGetBits(events) & (failure | discarding | input_stopped)) &&
                     esp_websocket_client_send_text(ws, text, len, pdMS_TO_TICKS(timeout)) == len;
     if (!ok) reject(online() ? Fault::send : Fault::offline);
     return ok;
@@ -671,6 +671,7 @@ esp_websocket_client_handle_t connect_session() {
     call_count = 0;
     if (!online() || time(nullptr) < 1735689600 || (xEventGroupGetBits(events) & input_stopped)) return nullptr;
     xEventGroupClearBits(events, socket_bits);
+    if (xEventGroupGetBits(events) & input_stopped) return nullptr;
     used = 0;
     const auto start = esp_timer_get_time();
     char headers[300];
@@ -706,7 +707,7 @@ esp_websocket_client_handle_t connect_session() {
 }
 
 bool healthy(esp_websocket_client_handle_t ws) {
-    return ws && online() && !(xEventGroupGetBits(events) & failure) &&
+    return ws && online() && !(xEventGroupGetBits(events) & (failure | input_stopped)) &&
            esp_websocket_client_is_connected(ws);
 }
 
@@ -739,8 +740,9 @@ void run(void*) {
                 close_session(ws);
                 continue;
             }
-            const auto bits = xEventGroupWaitBits(events, wake | failure, pdFALSE, pdFALSE,
+            const auto bits = xEventGroupWaitBits(events, wake | failure | input_stopped, pdFALSE, pdFALSE,
                                                   pdMS_TO_TICKS(remaining));
+            if (bits & input_stopped) continue;
             if (!(bits & wake)) {
                 close_session(ws);
                 if (!(bits & failure)) continue;
