@@ -24,6 +24,7 @@ def report(path: Path) -> int:
                 continue
             if stage in {"wake", "follow_up"} and turn in active:
                 print(f"#{turn} incomplete")
+                active.pop(turn)
             row = active.setdefault(turn, {})
             if stage in {"search_start", "output_ack_timeout"} or stage in SEARCH_OUTCOMES:
                 row[stage] = timestamp
