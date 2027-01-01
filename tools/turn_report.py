@@ -27,8 +27,17 @@ def report(path: Path) -> int:
                 print(f"#{turn} incomplete")
                 active.pop(turn)
             row = active.setdefault(turn, {})
-            if stage in {"search_start", "output_ack_timeout"} or stage in SEARCH_OUTCOMES:
+            if stage in {"output_ack_timeout", "volume"}:
                 row[stage] = timestamp
+            if stage == "search_start":
+                row[stage] = timestamp
+                # Associate playback with the latest search, not a previous one.
+                for key in ("search_outcome", "search_end", "useful_play"):
+                    row.pop(key, None)
+            if (stage in SEARCH_OUTCOMES and int(timestamp) >= int(row.get("search_start", "0"))):
+                row["search_outcome"] = stage
+                row["search_end"] = timestamp
+                row.pop("useful_play", None)
             if stage == "follow_up":
                 row["connection"] = "follow_up"
             if stage == "conversation_end":
@@ -51,6 +60,10 @@ def report(path: Path) -> int:
                 # Each response can start the DAC separately. Keep the first
                 # playback's own observation, not another response's completion.
                 row.setdefault("streaming", values.pop("streaming", ""))
+                # A preamble is not the answer. Find the first playback after
+                # the matching search outcome, even when both share one turn.
+                if "search_end" in row and int(timestamp) >= int(row["search_end"]):
+                    row.setdefault("useful_play", timestamp)
             row.update(values)
             if stage != "end":
                 continue
@@ -68,9 +81,12 @@ def report(path: Path) -> int:
 
             mismatch = hint in {"louder", "quieter", *map(str, range(1, 11))} and hint != action
             change = f" {number('from')}->{number('to')}" if "from" in row else ""
-            def interval(start: str, end: str) -> str:
+            def interval(start: str, end: str, *, clamp: bool = True) -> str:
                 a, b = number(start), number(end)
-                return str(max(0, int(b) - int(a))) if a.isdigit() and b.isdigit() else "-"
+                if not a.isdigit() or not b.isdigit():
+                    return "-"
+                elapsed = int(b) - int(a)
+                return str(max(0, elapsed)) if clamp or elapsed >= 0 else "-"
 
             stream = number("streaming")
             # A tool confirmation has its own audio after a spoken preamble.
@@ -78,10 +94,14 @@ def report(path: Path) -> int:
             if first == "-":
                 first = number("first_ms")
             context = f" exit={row['exit']}" if row.get("exit") in {"voice", "silence", "no_quiet_gap", "session_lost", "session_limit"} else ""
-            if "search_start" in row:
-                outcome = next((name for name in SEARCH_OUTCOMES if name in row), "")
-                label = SEARCH_OUTCOMES.get(outcome, "unknown")
-                context += f" search={label} search_ms={interval('search_start', outcome)}"
+            if "search_start" in row or "search_end" in row:
+                label = SEARCH_OUTCOMES.get(row.get("search_outcome", ""), "unknown")
+                context += (f" search={label} search_ms={interval('search_start', 'search_end', clamp=False)}"
+                            f" useful_play_ms={interval('capture', 'useful_play', clamp=False)}")
+            if action != "none" or "volume" in row:
+                # The volume event logs the selected transition, not physical
+                # output or the completion of persistence.
+                change += f" action_decision_ms={interval('capture', 'volume', clamp=False)}"
             if "output_ack_timeout" in row:
                 context += " ack_timeout=1"
             if "sync_ms" in row:
