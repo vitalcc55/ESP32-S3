@@ -13,7 +13,8 @@ enum class Fault {
 void next_slot();
 void follow_capture();
 void begin(bool follow_up = false);
-void interruption(bool off, unsigned mute_us);
+enum class Mute { already_silent, amplifier_off, failed };
+void interruption(Mute result, unsigned mute_us);
 void truncation(unsigned cut_ms, unsigned received_ms, bool cancel);
 void fail(Fault reason);
 void mark(const char* stage);

@@ -8,6 +8,7 @@ ACTIONS = {"get", "louder", "quieter", "unknown", "off", "volume", "other", "non
 ACTIONS.update(map(str, range(11)))
 RESULTS = set("ok no_command overrun unconfigured offline clock websocket transport timeout model "
               "protocol api audio_limit decode encode send tool resample playback capture_failed interrupted context empty_response".split())
+SEARCH_OUTCOMES = {"search_ok": "ok", "search_failed": "unverified", "search_cancelled": "cancelled", "search_timeout": "timeout"}
 
 
 def report(path: Path) -> int:
@@ -24,7 +25,7 @@ def report(path: Path) -> int:
             if stage in {"wake", "follow_up"} and turn in active:
                 print(f"#{turn} incomplete")
             row = active.setdefault(turn, {})
-            if stage in {"search_start", "search_ok", "search_failed"}:
+            if stage in {"search_start", "output_ack_timeout"} or stage in SEARCH_OUTCOMES:
                 row[stage] = timestamp
             if stage == "follow_up":
                 row["connection"] = "follow_up"
@@ -41,9 +42,14 @@ def report(path: Path) -> int:
                 row["connection"] = stage
             if stage in {"capture", "configured", "upload_start", "first_append", "uploaded", "commit"}:
                 row[stage] = timestamp
-            if stage in {"first_audio", "play", "response_done"}:
+            if stage == "first_audio":
                 row.setdefault(stage, timestamp)
-            row.update(re.findall(r"(\w+)=([-.\w]+)", fields))
+            values = dict(re.findall(r"(\w+)=([-.\w]+)", fields))
+            if stage == "play":
+                # Each response can start the DAC separately. Keep the first
+                # playback's own observation, not another response's completion.
+                row.setdefault("streaming", values.pop("streaming", ""))
+            row.update(values)
             if stage != "end":
                 continue
             count += 1
@@ -64,23 +70,25 @@ def report(path: Path) -> int:
                 a, b = number(start), number(end)
                 return str(max(0, int(b) - int(a))) if a.isdigit() and b.isdigit() else "-"
 
-            # response.done may arrive while the DAC is starting.
             stream = number("streaming")
-            if number("play").isdigit() and number("response_done").isdigit():
-                stream = str(int(int(row["play"]) < int(row["response_done"])))
             # A tool confirmation has its own audio after a spoken preamble.
             first = interval("capture", "first_audio")
             if first == "-":
                 first = number("first_ms")
             context = f" exit={row['exit']}" if row.get("exit") in {"voice", "silence", "no_quiet_gap", "session_lost", "session_limit"} else ""
             if "search_start" in row:
-                outcome = next((name for name in ("search_ok", "search_failed") if name in row), "end")
-                label = outcome.removeprefix("search_") if outcome != "end" else result
+                outcome = next((name for name in SEARCH_OUTCOMES if name in row), "")
+                label = SEARCH_OUTCOMES.get(outcome, "unknown")
                 context += f" search={label} search_ms={interval('search_start', outcome)}"
+            if "output_ack_timeout" in row:
+                context += " ack_timeout=1"
             if "sync_ms" in row:
                 context += f" sync_ms={number('sync_ms')}"
             if "mute_us" in row:
-                context += (f" pa_off={number('pa_off')} mute_us={number('mute_us')}"
+                mute = row.get("mute", "")
+                outcome = (f"mute={mute}" if mute in {"already_silent", "amplifier_off", "failed"}
+                           else f"pa_off={number('pa_off')}")  # Older firmware used a boolean.
+                context += (f" {outcome} mute_us={number('mute_us')}"
                             f" cut_ms={number('cut_ms')}/{number('received_ms')} cancel={number('cancel')}")
             print(f"#{turn} {result}{context} asr={hint} tool={action}{change}"
                   f" link={row.get('connection', '-')} wait_ms={interval('capture', 'configured')}"
@@ -88,7 +96,8 @@ def report(path: Path) -> int:
                   f" upload_ms={interval('upload_start', 'uploaded')} tail_ms={interval('capture', 'commit')}"
                   f" drops={number('dma')}/{number('queue')} first_ms={first}"
                   f" play_ms={number('play_ms')} stream={stream}"
-                  f" gap_ms={number('max_write_gap_ms')}" + (" CHECK_INTENT" if mismatch else ""))
+                  f" gap_ms={number('max_write_gap_ms')} output_pcm_ms={number('output_pcm_ms')}"
+                  f" min_ram_since_boot={number('min_ram')}" + (" CHECK_INTENT" if mismatch else ""))
             active.pop(turn)
     for turn in active:
         print(f"#{turn} incomplete")
