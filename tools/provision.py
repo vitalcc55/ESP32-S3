@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 OFFSET = 0x10000
 MAGIC = b"SPKR_CFG"
 RECORD = struct.Struct("<8s33s65s256s")
-LAYOUT = "4811619cacae08ef2e0e71b7220c6033a346ca5da7ca179082408c963ef530b5"
+BACKUP_SHA256 = "f265af15f299399a33dd59ba248efcf009596c9b8919924255760f7caa2b511d"
+PARTITION_TABLE_SHA256 = "4811619cacae08ef2e0e71b7220c6033a346ca5da7ca179082408c963ef530b5"
 
 
 def valid(data: bytes) -> bool:
@@ -25,7 +26,15 @@ def valid(data: bytes) -> bool:
             and data[RECORD.size+4:] == b"\xff" * (4092 - RECORD.size))
 
 
-def provision(port: str, ssid: bytes, password: bytes) -> None:
+def board_mac(value: str) -> bytes:
+    if not re.fullmatch(r"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}", value):
+        raise argparse.ArgumentTypeError("expected six colon-separated hexadecimal octets")
+    return bytes.fromhex(value.replace(":", " "))
+
+
+def provision(port: str, backup: Path, expected_mac: bytes, ssid: bytes, password: bytes) -> None:
+    if hashlib.sha256(backup.read_bytes()).hexdigest() != BACKUP_SHA256:
+        raise ValueError("backup")
     secret = ROOT / ".env.local"
     if secret.is_symlink():
         raise ValueError("secret path")
@@ -35,19 +44,15 @@ def provision(port: str, ssid: bytes, password: bytes) -> None:
     data = RECORD.pack(MAGIC, ssid, password, match[1])
     data += struct.pack("<I", zlib.crc32(data))
     expected = data.ljust(4096, b"\xff")
-    backup = next((ROOT / "backups").glob("*/flash-16MiB.bin")).read_bytes()
-    if hashlib.sha256(backup).hexdigest() != "f265af15f299399a33dd59ba248efcf009596c9b8919924255760f7caa2b511d":
-        raise ValueError("backup")
-    identity = (ROOT / ".tmp/.codex/chip.log").read_text().lower()
     with esptool.detect_chip(port) as chip:
         try:
             info = chip.get_security_info()
-            if (chip.CHIP_NAME != "ESP32-S3" or bytes(chip.read_mac()).hex(":") not in identity
+            if (chip.CHIP_NAME != "ESP32-S3" or bytes(chip.read_mac()) != expected_mac
                     or info["flags"] or info["flash_crypt_cnt"]):
                 raise ValueError("device")
             esp = chip.run_stub()
             esptool.attach_flash(esp)
-            if hashlib.sha256(esp.read_flash(0x8000, 3072)).hexdigest() != LAYOUT:
+            if hashlib.sha256(esp.read_flash(0x8000, 3072)).hexdigest() != PARTITION_TABLE_SHA256:
                 raise ValueError("partition table")
             previous = esp.read_flash(OFFSET, 4096)
             if previous != b"\xff" * 4096 and not valid(previous):
@@ -66,6 +71,9 @@ def main() -> int:
         return 2
     parser = argparse.ArgumentParser()
     parser.add_argument("port")
+    parser.add_argument("--backup", required=True, type=Path, help="Verified full backup for this speaker")
+    parser.add_argument("--board-mac", required=True, type=board_mac,
+                        help="Expected MAC from the previously verified board record (aa:bb:cc:dd:ee:ff)")
     args = parser.parse_args()
     window = tk.Tk()
     window.title("ESP32-S3 • Настройка Wi-Fi 2,4 ГГц")
@@ -100,7 +108,7 @@ def main() -> int:
         window.update_idletasks()
         try:
             with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
-                provision(args.port, ssid, password)
+                provision(args.port, args.backup, args.board_mac, ssid, password)
         except (Exception, SystemExit) as exc:
             print("Provisioning failed", type(exc).__name__, flush=True)
             status.set("Ошибка проверки или записи. Сообщите агенту.")
