@@ -162,11 +162,11 @@ void perform(void*) {
     if (client) esp_http_client_cleanup(client);
     cJSON_free(payload);
     auto* root = ok ? cJSON_ParseWithOpts(body, nullptr, true) : nullptr;
+    free(body); // The parsed tree owns its strings.
     auto* answer = extract(root);
     const auto no_answer = esp_timer_get_time() >= deadline ? Status::timeout : Status::unverified;
     worker_result = {answer ? Status::confirmed : no_answer, answer};
     cJSON_Delete(root);
-    free(body);
     maintenance::event("search", "http=%d bytes=%d cited=%d internal=%u psram=%u stack=%u",
                        status, size, int(answer != nullptr), unsigned(ram),
                        unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
