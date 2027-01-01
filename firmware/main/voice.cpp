@@ -29,6 +29,11 @@ QueueHandle_t mic_blocks;
 std::atomic_uint queue_drops{}, queued_samples{};
 unsigned capture_drops() { return dropped_blocks() + queue_drops.load(); }
 
+void mark_frontend_stopped() {
+    maintenance::audio_stopped();
+    stopped = true;
+}
+
 void capture(void* owner) {
     const int count = api->get_feed_chunksize(pipeline);
     auto* raw = new (std::nothrow) Frame[count];
@@ -47,7 +52,7 @@ void capture(void* owner) {
             ++queue_drops;
         }
     }
-    stopped = true;
+    mark_frontend_stopped();
     delete[] raw;
     delete[] mmr;
     xTaskNotifyGive(static_cast<TaskHandle_t>(owner));
@@ -61,13 +66,13 @@ void feed(void* owner) {
         if (xQueueReceive(mic_blocks, mmr, pdMS_TO_TICKS(250)) != pdTRUE) continue;
         if (api->feed(pipeline, mmr) <= 0) break;
     }
-    stopped = true;
+    mark_frontend_stopped();
     delete[] mmr;
     xTaskNotifyGive(static_cast<TaskHandle_t>(owner));
     vTaskDelete(nullptr);
 }
 
-enum class State { idle, armed, follow_up, recording_speech, capture_committed, waiting, playing, cancelling, error };
+enum class State { idle, armed, follow_up, recording_speech, capture_finished, waiting, playing, cancelling, error };
 constexpr unsigned per_ms = sample_rate / 1000;
 constexpr unsigned vad_speech_confirmation_ms = 128;
 constexpr unsigned follow_up_window_ms = 8000;
@@ -85,7 +90,7 @@ class Turn {
     unsigned elapsed = 0;
     unsigned quiet = 0;
     int64_t follow_up_deadline = 0;
-    unsigned fetched = 0, pending_audio = 0;
+    unsigned fetched = 0, pending_samples = 0;
     bool window_open = false;
     bool separated = false;
     bool interrupted = false;
@@ -143,7 +148,7 @@ public:
         const unsigned samples = frame.data_size / sizeof(int16_t);
         fetched += samples;
         const bool speech = frame.vad_state == VAD_SPEECH;
-        const bool answering = state == State::playing || state == State::waiting || state == State::capture_committed;
+        const bool answering = state == State::playing || state == State::waiting || state == State::capture_finished;
         if (frame.wakeup_state == WAKENET_DETECTED && (state == State::idle || answering)) {
             if (state == State::idle && !maintenance::enter_dialogue()) return ESP_OK;
             const unsigned dma_at_wake = dropped_blocks();
@@ -165,7 +170,7 @@ public:
         switch (state) {
         case State::idle:
             break;
-        case State::follow_up:
+        case State::follow_up: {
             if (session_failed()) {
                 trace::fail(trace::Fault::transport);
                 finish_recording(0, CaptureEnd::discard);
@@ -177,26 +182,43 @@ public:
                 finish_recording(0, CaptureEnd::discard);
                 return transition(State::cancelling, 0x000004);
             }
+            const bool before_boundary = pending_samples != 0;
+            pending_samples -= std::min(pending_samples, samples);
             // Drain pre-existing mic and AFE backlog before showing turquoise.
             if (!window_open) {
-                if (elapsed <= pending_audio || speech) {
+                if (before_boundary || speech) {
                     quiet = 0;
                     break;
                 }
                 quiet += samples;
                 if (quiet < 96 * per_ms) break;
+                const auto result = show(0x001010);
+                if (result != ESP_OK) return result;
                 window_open = true;
+                // Audio may have accumulated while waiting for the quiet gap
+                // or drawing the ring. Exclude that entire prefix from capture.
+                pending_samples = queued_samples.load() - fetched;
+                separated = true;
                 quiet = 0;
                 // Confirm speech which began at the end of the user-visible window.
                 follow_up_deadline = esp_timer_get_time() + 1000LL * (follow_up_window_ms + vad_speech_confirmation_ms);
                 trace::mark("window_open");
-                return show(0x001010);
+                break;
+            }
+            if (before_boundary) {
+                // A fetch frame crossing the boundary is excluded too.
+                // Ongoing speech from this prefix needs a new quiet gap.
+                separated = !speech;
+                break;
             }
             if (!speech) {
+                separated = true;
                 quiet += samples;
                 break;
             }
-            return start_speech(frame, quiet);
+            if (separated) return start_speech(frame, quiet);
+            break;
+        }
         case State::armed:
             // A short VAD tail belongs to the wake phrase. Longer continuous
             // speech can already contain the command, so keep it from detection.
@@ -234,12 +256,12 @@ public:
                     return transition(State::error, 0x100000, "capture_overrun");
                 }
                 finish_recording(saved, CaptureEnd::commit);
-                return transition(State::capture_committed, 0x101010, reason == CaptureStop::silence ? "speech_end" : "speech_limit");
+                return transition(State::capture_finished, 0x101010, reason == CaptureStop::silence ? "speech_end" : "speech_limit");
             }
             publish_audio(saved);
             break;
         }
-        case State::capture_committed:
+        case State::capture_finished:
             if (elapsed >= 240 * per_ms) return transition(State::waiting, 0x090010, "waiting");
             break;
         case State::waiting:
@@ -252,11 +274,13 @@ public:
                 trace::begin(true);
                 prepare_turn();
                 window_open = false;
-                pending_audio = queued_samples.load() - fetched;
+                pending_samples = queued_samples.load() - fetched;
                 // Abort if the pipeline cannot settle, e.g. sustained speech.
                 follow_up_deadline = esp_timer_get_time() + 2000000;
                 return transition(State::follow_up, 0x090010);
-            case DialogueStatus::waiting: break;
+            case DialogueStatus::waiting:
+                if (state != State::waiting) return transition(State::waiting, 0x090010, "waiting");
+                break;
             case DialogueStatus::playing:
                 if (state != State::playing) return transition(State::playing, 0x001020, "playing");
                 break;
@@ -341,11 +365,12 @@ esp_err_t run_capture(i2c_master_bus_handle_t bus, [[maybe_unused]] const char* 
     ESP_RETURN_ON_ERROR(start_capture(bus), tag, "capture");
     // Both feed and fetch perform DSP. Keep feed off the main task's core.
     if (xTaskCreatePinnedToCore(capture, "mic", 4096, xTaskGetCurrentTaskHandle(), 15, nullptr, 1) != pdPASS) {
+        mark_frontend_stopped();
         stop_capture();
         return ESP_ERR_NO_MEM;
     }
     if (xTaskCreatePinnedToCore(feed, "afe_feed", 8192, xTaskGetCurrentTaskHandle(), 8, nullptr, 1) != pdPASS) {
-        stopped = true;
+        mark_frontend_stopped();
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         stop_capture();
         return ESP_ERR_NO_MEM;
@@ -402,29 +427,36 @@ esp_err_t run_capture(i2c_master_bus_handle_t bus, [[maybe_unused]] const char* 
                      unsigned(uxTaskGetStackHighWaterMark(nullptr)));
         }
     }
-    stopped = true;
+    mark_frontend_stopped();
 #ifndef SPEAKER_WAKE_TEST
-    maintenance::audio_stopped();
     turn.abort_capture();
     stop_dialogue();
 #endif
     ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
     ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
     stop_capture();
+    maintenance::leave_dialogue();
     return result == ESP_OK ? ESP_FAIL : result;
 }
 } // namespace
 
 esp_err_t initialize_voice_frontend() {
     models = srmodel_load(bundle);
-    if (!models) return ESP_ERR_NOT_FOUND;
+    if (!models) {
+        mark_frontend_stopped();
+        return ESP_ERR_NOT_FOUND;
+    }
     const auto result = configure_frontend();
-    if (result != ESP_OK) release_frontend();
+    if (result != ESP_OK) {
+        mark_frontend_stopped();
+        release_frontend();
+    }
     return result;
 }
 
 esp_err_t listen(i2c_master_bus_handle_t bus, const char* realtime_key) {
     const auto result = run_capture(bus, realtime_key);
+    mark_frontend_stopped();
     release_frontend();
     return result;
 }
