@@ -91,10 +91,14 @@ R"(
   }
 })";
 constexpr size_t input_limit = 16 * 16000, output_limit = 24 * 24000;
+constexpr size_t chunk_samples = 512; // 32 ms of 16 kHz PCM
+constexpr size_t scratch_samples = 1024;
+constexpr size_t packet_size = 3000; // 1024 PCM16 samples in Base64 plus JSON
 constexpr size_t message_limit = 128 * 1024;
 constexpr EventBits_t created = 1, updated = 2, complete = 4, failure = 8, recorded = 16, tool = 32;
 // Capture owns wake/recorded. Replacing a failed socket must never clear them.
 constexpr EventBits_t wake = 64, responding = 128;
+constexpr EventBits_t progress = 256, discarding = 512;
 constexpr EventBits_t socket_bits = created | updated | complete | failure | tool | responding;
 constexpr unsigned renew_seconds = 50 * 60;
 EventGroupHandle_t events;
@@ -103,7 +107,8 @@ std::atomic<Reply> state{Reply::finished};
 char key[256];
 int16_t *input, *answer, *converted;
 char *message, *packet;
-size_t captured, received, used;
+size_t captured, stored_samples, received, used;
+std::atomic_size_t published{};
 int64_t wake_at;
 std::atomic_size_t available{};
 char call_id[128], action[12];
@@ -238,21 +243,10 @@ bool wait_for(EventBits_t bit, unsigned timeout) {
 
 bool send(esp_websocket_client_handle_t ws, const char* text) {
     const auto len = int(strlen(text));
-    const bool ok = online() && !(xEventGroupGetBits(events) & failure) &&
+    const bool ok = online() && !(xEventGroupGetBits(events) & (failure | discarding)) &&
                     esp_websocket_client_send_text(ws, text, len, pdMS_TO_TICKS(5000)) == len;
     if (!ok) reject(online() ? Fault::send : Fault::offline);
     return ok;
-}
-
-uint32_t convert(int16_t* src, uint32_t count, uint32_t from, uint32_t to) {
-    esp_ae_rate_cvt_handle_t converter{};
-    esp_ae_rate_cvt_cfg_t cfg{from, to, 1, 16, 2, ESP_AE_RATE_CVT_PERF_TYPE_SPEED};
-    if (esp_ae_rate_cvt_open(&cfg, &converter)) return 0;
-    uint32_t n{};
-    if (esp_ae_rate_cvt_get_max_out_sample_num(converter, count, &n) || n > output_limit ||
-        esp_ae_rate_cvt_process(converter, src, count, converted, &n)) n = 0;
-    esp_ae_rate_cvt_close(converter);
-    return n;
 }
 
 bool acknowledge_volume(esp_websocket_client_handle_t ws) {
@@ -305,7 +299,7 @@ bool stream_reply(esp_websocket_client_handle_t ws) {
             continue;
         }
         const auto count = std::min(left, block);
-        uint32_t samples = 1024;
+        uint32_t samples = scratch_samples;
         if (esp_ae_rate_cvt_process(converter, answer + cursor, count, converted, &samples)) {
             trace::fail(Fault::resample);
             break;
@@ -331,31 +325,79 @@ bool stream_reply(esp_websocket_client_handle_t ws) {
     return ok;
 }
 
-bool exchange_audio(esp_websocket_client_handle_t ws) {
-    if (!(xEventGroupGetBits(events) & recorded) || !captured) return false;
-    trace::mark("upload_start");
-    const auto count = convert(input, captured, 16000, 24000);
-    if (count < 2400) {
+bool upload_audio(esp_websocket_client_handle_t ws) {
+    esp_ae_rate_cvt_handle_t converter{};
+    esp_ae_rate_cvt_cfg_t cfg{16000, 24000, 1, 16, 2, ESP_AE_RATE_CVT_PERF_TYPE_SPEED};
+    if (esp_ae_rate_cvt_open(&cfg, &converter)) {
+        trace::fail(Fault::resample);
+        return false;
+    }
+    uint32_t capacity{};
+    if (esp_ae_rate_cvt_get_max_out_sample_num(converter, chunk_samples, &capacity) ||
+        capacity > scratch_samples) {
+        esp_ae_rate_cvt_close(converter);
         trace::fail(Fault::resample);
         return false;
     }
     constexpr char prefix[] = R"({"type":"input_audio_buffer.append","audio":")";
     memcpy(packet, prefix, sizeof(prefix)-1);
     auto* encoded = reinterpret_cast<unsigned char*>(packet + sizeof(prefix)-1);
-    for (size_t i = 0; i < count; i += 1440) {
+    size_t cursor = 0, sent = 0, chunks = 0;
+    bool ok = false;
+    trace::mark("upload_start");
+    for (;;) {
+        // Clear only the hint, then snapshot the producer's immutable prefix.
+        // A notification arriving after this point survives until the next pass.
+        const auto bits = xEventGroupClearBits(events, progress);
+        const bool done = bits & recorded;
+        if ((bits & (failure | discarding)) || (done && !captured)) break;
+        const auto limit = done ? captured : published.load();
+        const auto count = std::min(chunk_samples, limit - cursor);
+        if (done && !count) {
+            ok = sent >= 2400 && cursor == captured;
+            if (!ok) trace::fail(Fault::resample);
+            break;
+        }
+        if (!done && count < chunk_samples) {
+            xEventGroupWaitBits(events, progress | recorded | failure | discarding, pdFALSE, pdFALSE, portMAX_DELAY);
+            continue;
+        }
+        uint32_t n = scratch_samples;
+        if (esp_ae_rate_cvt_process(converter, input + cursor, count, converted, &n)) {
+            trace::fail(Fault::resample);
+            break;
+        }
+        cursor += count;
+        if (!n) continue; // The filter can retain a short fragment.
         size_t bytes{};
-        if (mbedtls_base64_encode(encoded, 6401, &bytes, reinterpret_cast<unsigned char*>(converted+i),
-                                  2 * std::min<size_t>(1440, count-i))) {
+        if (mbedtls_base64_encode(encoded, packet_size - sizeof(prefix) - 2, &bytes,
+                                  reinterpret_cast<unsigned char*>(converted), 2 * n)) {
             trace::fail(Fault::encode);
-            return false;
+            break;
         }
         memcpy(encoded + bytes, "\"}", 3);
-        if (!send(ws, packet)) return false;
+        if (xEventGroupGetBits(events) & discarding) break;
+        if (!send(ws, packet)) {
+            if (!(xEventGroupGetBits(events) & discarding))
+                trace::fail(online() ? Fault::send : Fault::offline);
+            break;
+        }
+        if (chunks == 0) trace::mark("first_append");
+        ++chunks;
+        sent += n;
     }
-    trace::mark("uploaded");
+    esp_ae_rate_cvt_close(converter);
+    ESP_LOGI(tag, "uplink chunks=%u input=%u output=%u", unsigned(chunks), unsigned(cursor), unsigned(sent));
+    if (ok) trace::mark("uploaded");
+    return ok;
+}
+
+bool exchange_audio(esp_websocket_client_handle_t ws) {
+    if (!upload_audio(ws)) return false;
     xEventGroupSetBits(events, responding);
-    return send(ws, R"({"type":"input_audio_buffer.commit"})") &&
-           send(ws, R"({"type":"response.create"})") && stream_reply(ws);
+    if (!send(ws, R"({"type":"input_audio_buffer.commit"})")) return false;
+    trace::mark("commit");
+    return send(ws, R"({"type":"response.create"})") && stream_reply(ws);
 }
 
 void close_session(esp_websocket_client_handle_t& ws) {
@@ -408,20 +450,29 @@ bool healthy(esp_websocket_client_handle_t ws) {
 
 void run(void*) {
     unsigned backoff = 2;
+    esp_websocket_client_handle_t ws{};
+    int64_t ready_at{};
     for (;;) {
-        used = received = played = max_write_gap = 0;
-        available = 0;
-        call_id[0] = action[0] = 0;
-        if (!online() || time(nullptr) < 1735689600) {
-            if (!(xEventGroupWaitBits(events, wake, pdFALSE, pdFALSE, pdMS_TO_TICKS(500)) & wake))
-                continue;
+        if (!ws) {
+            used = received = played = max_write_gap = 0;
+            available = 0;
+            call_id[0] = action[0] = 0;
+            if (!online() || time(nullptr) < 1735689600) {
+                if (!(xEventGroupWaitBits(events, wake, pdFALSE, pdFALSE, pdMS_TO_TICKS(500)) & wake))
+                    continue;
+            }
+            ws = connect_session();
+            ready_at = esp_timer_get_time();
         }
-        auto ws = connect_session();
-        const auto ready_at = esp_timer_get_time();
         if (ws) {
             backoff = 2;
+            const auto remaining = renew_seconds * 1000LL - (esp_timer_get_time() - ready_at) / 1000;
+            if (remaining <= 0) {
+                close_session(ws);
+                continue;
+            }
             const auto bits = xEventGroupWaitBits(events, wake | failure, pdFALSE, pdFALSE,
-                                                  pdMS_TO_TICKS(renew_seconds * 1000));
+                                                  pdMS_TO_TICKS(remaining));
             if (!(bits & wake)) {
                 close_session(ws);
                 if (!(bits & failure)) continue;
@@ -439,18 +490,31 @@ void run(void*) {
         set_interactive_wifi(true);
         trace::mark(ws && ready_at <= wake_at ? "warm" : "cold");
         if (healthy(ws)) trace::mark("configured");
-        const auto bits = xEventGroupWaitBits(events, recorded | failure, pdFALSE, pdFALSE, portMAX_DELAY);
-        if (!(bits & recorded) || !healthy(ws)) {
+        const auto bits = xEventGroupWaitBits(events, progress | recorded | failure, pdFALSE, pdFALSE, portMAX_DELAY);
+        if (!healthy(ws)) {
             close_session(ws);
-            if (!(bits & recorded) || captured) {
+            if (!(bits & discarding) && (!(bits & recorded) || captured)) {
                 trace::mark("reconnect");
                 ws = connect_session();
+                ready_at = esp_timer_get_time();
                 if (healthy(ws)) trace::mark("configured");
             }
         }
-        xEventGroupWaitBits(events, recorded, pdFALSE, pdTRUE, portMAX_DELAY);
+        // Reconnect only before upload. A partially sent turn is never replayed.
+        const auto pending = xEventGroupWaitBits(events, progress | recorded, pdFALSE, pdFALSE, portMAX_DELAY);
+        // Wake alone did not publish PCM. Keep socket state (including any
+        // concurrent failure) and the original deadline, never a used session.
+        if ((pending & recorded) && !(pending & (progress | discarding)) &&
+            !stored_samples && healthy(ws)) {
+            set_interactive_wifi(false);
+            trace::mark("kept_empty_session");
+            trace::finish(0, 0);
+            xEventGroupClearBits(events, recorded | wake);
+            state = Reply::finished;
+            continue;
+        }
         bool ok = false;
-        if (captured) {
+        if (!(pending & discarding) && (!(pending & recorded) || captured)) {
             if (!online()) trace::fail(Fault::offline);
             else if (time(nullptr) < 1735689600) trace::fail(Fault::clock);
             else if (!healthy(ws)) trace::fail(Fault::websocket);
@@ -458,14 +522,16 @@ void run(void*) {
         }
         close_session(ws);
         set_interactive_wifi(false);
+        // Even after a send failure the microphone may still be writing.
+        xEventGroupWaitBits(events, recorded, pdFALSE, pdTRUE, portMAX_DELAY);
         if (!ok && captured) trace::fail(online() ? Fault::transport : Fault::offline);
         trace::finish(played, max_write_gap);
-        memset(input, 0, captured * 2);
+        memset(input, 0, stored_samples * 2);
         memset(answer, 0, received * 2);
-        memset(converted, 0, output_limit * 2);
-        memset(packet, 0, 6600);
+        memset(converted, 0, scratch_samples * 2);
+        memset(packet, 0, packet_size);
         memset(message, 0, message_limit + 1);
-        xEventGroupClearBits(events, recorded | wake | socket_bits);
+        xEventGroupClearBits(events, discarding | progress | recorded | wake | socket_bits);
         state = ok || !captured ? Reply::finished : Reply::failed;
     }
 }
@@ -482,9 +548,9 @@ esp_err_t start_dialogue() {
 #endif
     input = static_cast<int16_t*>(heap_caps_malloc(input_limit*2, MALLOC_CAP_SPIRAM));
     answer = static_cast<int16_t*>(heap_caps_malloc(output_limit*2, MALLOC_CAP_SPIRAM));
-    converted = static_cast<int16_t*>(heap_caps_malloc(output_limit*2, MALLOC_CAP_SPIRAM));
+    converted = static_cast<int16_t*>(heap_caps_malloc(scratch_samples*2, MALLOC_CAP_SPIRAM));
     message = static_cast<char*>(heap_caps_malloc(message_limit+1, MALLOC_CAP_SPIRAM));
-    packet = static_cast<char*>(heap_caps_malloc(6600, MALLOC_CAP_SPIRAM));
+    packet = static_cast<char*>(heap_caps_malloc(packet_size, MALLOC_CAP_SPIRAM));
     events = xEventGroupCreate();
     if (!input || !answer || !converted || !message || !packet || !events) return ESP_ERR_NO_MEM;
     if (start_network(key) != ESP_OK) {
@@ -499,11 +565,20 @@ Reply reply_state() { return state.load(); }
 void connection_lost() { xEventGroupSetBits(events, failure); }
 void prepare_turn() {
     if (!worker) return;
+    published = 0;
     wake_at = esp_timer_get_time();
     state = Reply::waiting;
     xEventGroupSetBits(events, wake);
 }
-void submit(size_t samples) {
+void publish_audio(size_t samples) {
+    if (!worker) return;
+    published.store(samples);
+    xEventGroupSetBits(events, progress);
+}
+void stop_upload() {
+    if (worker) xEventGroupSetBits(events, discarding);
+}
+void finish_recording(size_t samples, CaptureEnd end) {
     if (!worker) {
         trace::fail(Fault::unconfigured);
         trace::finish(0, 0);
@@ -511,7 +586,8 @@ void submit(size_t samples) {
         state = Reply::failed;
         return;
     }
-    captured = samples;
+    stored_samples = samples;
+    captured = end == CaptureEnd::commit ? samples : 0;
     xEventGroupSetBits(events, recorded);
 }
 }

@@ -12,7 +12,7 @@ constexpr char tag[] = "turn";
 constexpr const char* names[] = {
     "none", "no_command", "overrun", "unconfigured", "offline", "clock", "websocket",
     "transport", "timeout", "model", "protocol", "api", "audio_limit", "decode",
-    "encode", "send", "tool", "resample", "playback", "empty_response"
+    "encode", "send", "tool", "resample", "playback", "capture_failed", "empty_response"
 };
 static_assert(std::size(names) == unsigned(Fault::empty_response) + 1);
 std::atomic<Fault> fault{};

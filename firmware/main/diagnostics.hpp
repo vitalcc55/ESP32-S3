@@ -9,7 +9,7 @@ namespace diag::trace {
 enum class Fault {
     none, no_command, overrun, unconfigured, offline, clock, websocket, transport,
     timeout, model, protocol, api, audio_limit, decode, encode, send, tool,
-    resample, playback, empty_response
+    resample, playback, capture_failed, empty_response
 };
 void begin();
 void fail(Fault reason);

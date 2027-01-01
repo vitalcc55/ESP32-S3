@@ -8,7 +8,11 @@ enum class Reply { waiting, playing, failed, finished };
 esp_err_t start_dialogue();
 std::span<int16_t> recording();
 void prepare_turn();
-void submit(size_t samples);
+// The prefix [0, samples) becomes immutable until the worker finishes.
+void publish_audio(size_t samples);
+void stop_upload();
+enum class CaptureEnd { commit, discard };
+void finish_recording(size_t samples, CaptureEnd end);
 Reply reply_state();
 esp_err_t begin_playback(float gain_db);
 esp_err_t write_playback(std::span<const int16_t> pcm);

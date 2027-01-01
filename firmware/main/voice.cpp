@@ -69,14 +69,25 @@ class Turn {
     unsigned dma_before = 0, queue_before = 0;
 
     esp_err_t transition(State next, uint32_t color, const char* event) {
-        if (next != State::armed) trace::mark(event);
+        if (next != State::armed && next != State::cancelling) trace::mark(event);
         if (next == State::idle) saved = 0;
         state = next;
         elapsed = quiet = 0;
-        return show(color);
+        const auto result = show(color);
+        if (result == ESP_OK && next == State::speaking &&
+            dropped_blocks() == dma_before && queue_drops == queue_before)
+            publish_audio(saved);
+        return result;
     }
 
 public:
+    void abort_capture() {
+        if (state != State::armed && state != State::speaking) return;
+        stop_upload();
+        trace::fail(trace::Fault::capture_failed);
+        finish_recording(saved, CaptureEnd::discard);
+    }
+
     esp_err_t advance(const afe_fetch_result_t& frame) {
         const unsigned samples = frame.data_size / sizeof(int16_t);
         const bool speech = frame.vad_state == VAD_SPEECH;
@@ -125,7 +136,7 @@ public:
             }
             if (elapsed >= 6500 * per_ms) {
                 trace::fail(trace::Fault::no_command);
-                submit(0);
+                finish_recording(saved, CaptureEnd::discard);
                 return transition(State::cancelling, 0x000004, "no_command");
             }
             break;
@@ -134,19 +145,20 @@ public:
             std::copy_n(frame.data, keep, pcm.data() + saved);
             saved += keep;
             quiet = speech ? 0 : quiet + samples;
-            if (quiet >= 288 * per_ms || elapsed >= 15000 * per_ms) {
-                const auto dma = dropped_blocks() - dma_before;
-                const auto queue = queue_drops.load() - queue_before;
+            const auto dma = dropped_blocks() - dma_before;
+            const auto queue = queue_drops.load() - queue_before;
+            if (dma || queue || quiet >= 288 * per_ms || elapsed >= 15000 * per_ms) {
+                if (dma || queue) stop_upload();
                 trace::capture(pcm.first(saved), dma, queue, uxQueueMessagesWaiting(mic_blocks));
                 if (dma || queue) {
                     trace::fail(trace::Fault::overrun);
-                    std::fill_n(pcm.data(), saved, 0);
-                    submit(0);
+                    finish_recording(saved, CaptureEnd::discard);
                     return transition(State::error, 0x100000, "capture_overrun");
                 }
-                submit(saved);
+                finish_recording(saved, CaptureEnd::commit);
                 return transition(State::done, 0x101010, quiet ? "speech_end" : "speech_limit");
             }
+            publish_audio(saved);
             break;
         }
         case State::done:
@@ -253,6 +265,7 @@ esp_err_t listen(i2c_master_bus_handle_t bus) {
                      unsigned(uxTaskGetStackHighWaterMark(nullptr)));
         }
     }
+    turn.abort_capture();
     stopped = true;
     ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
     ulTaskNotifyTake(pdFALSE, portMAX_DELAY);

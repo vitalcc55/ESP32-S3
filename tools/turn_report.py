@@ -7,7 +7,7 @@ EVENT = re.compile(r"\bturn: id=(\d+) t=(\d+) stage=(\w+)(.*)")
 ACTIONS = {"get", "louder", "quieter", "unknown", "off", "volume", "other", "none", "ambiguous"}
 ACTIONS.update(map(str, range(11)))
 RESULTS = set("ok no_command overrun unconfigured offline clock websocket transport timeout model "
-              "protocol api audio_limit decode encode send tool resample playback empty_response".split())
+              "protocol api audio_limit decode encode send tool resample playback capture_failed empty_response".split())
 
 
 def report(path: Path) -> int:
@@ -18,7 +18,7 @@ def report(path: Path) -> int:
             event = EVENT.search(line)
             if not event:
                 continue
-            turn, _, stage, fields = event.groups()
+            turn, timestamp, stage, fields = event.groups()
             if stage in {"idle", "failed", "capture_overrun", "no_command", "waiting", "playing"}:
                 continue
             if stage == "wake" and turn in active:
@@ -26,8 +26,10 @@ def report(path: Path) -> int:
             row = active.setdefault(turn, {})
             if stage in {"warm", "cold", "reconnect"}:
                 row["connection"] = stage
-            if stage in {"capture", "configured", "upload_start", "uploaded"}:
-                row[stage] = event.group(2)
+            if stage in {"capture", "configured", "upload_start", "first_append", "uploaded", "commit"}:
+                row[stage] = timestamp
+            if stage in {"play", "response_done"}:
+                row.setdefault(stage, timestamp)
             row.update(re.findall(r"(\w+)=([-.\w]+)", fields))
             if stage != "end":
                 continue
@@ -49,11 +51,16 @@ def report(path: Path) -> int:
                 a, b = number(start), number(end)
                 return str(max(0, int(b) - int(a))) if a.isdigit() and b.isdigit() else "-"
 
+            # response.done may arrive while the DAC is starting.
+            stream = number("streaming")
+            if number("play").isdigit() and number("response_done").isdigit():
+                stream = str(int(int(row["play"]) < int(row["response_done"])))
             print(f"#{turn} {result} asr={hint} tool={action}{change}"
                   f" link={row.get('connection', '-')} wait_ms={interval('capture', 'configured')}"
-                  f" upload_ms={interval('upload_start', 'uploaded')}"
+                  f" lead_ms={interval('first_append', 'capture')}"
+                  f" upload_ms={interval('upload_start', 'uploaded')} tail_ms={interval('capture', 'commit')}"
                   f" drops={number('dma')}/{number('queue')} first_ms={number('first_ms')}"
-                  f" play_ms={number('play_ms')} stream={number('streaming')}"
+                  f" play_ms={number('play_ms')} stream={stream}"
                   f" gap_ms={number('max_write_gap_ms')}" + (" CHECK_INTENT" if mismatch else ""))
             active.pop(turn)
     for turn in active:
