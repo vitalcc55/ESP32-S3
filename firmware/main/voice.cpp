@@ -16,6 +16,7 @@
 namespace diag {
 namespace {
 constexpr char tag[] = "voice";
+constexpr float jarvis_threshold = 0.46f;
 extern const uint8_t bundle[] asm("_binary_srmodels_bin_start");
 const esp_afe_sr_iface_t* api{};
 esp_afe_sr_data_t* pipeline{};
@@ -255,7 +256,7 @@ public:
 esp_err_t listen(i2c_master_bus_handle_t bus) {
     auto* models = srmodel_load(bundle);
     if (!models) return ESP_ERR_NOT_FOUND;
-    auto* wake = esp_srmodel_filter(models, "wn10_ru_privetesp", nullptr);
+    auto* wake = esp_srmodel_filter(models, "wn9_jarvis_tts", nullptr);
     auto* vad = esp_srmodel_filter(models, "vadnet", nullptr);
     if (!wake || !vad) {
         ESP_LOGE(tag, "missing wake or VAD model");
@@ -285,11 +286,22 @@ esp_err_t listen(i2c_master_bus_handle_t bus) {
     if (api) pipeline = api->create_from_config(cfg);
     afe_config_free(cfg);
     if (!pipeline) return ESP_FAIL;
+    if (api->set_wakenet_threshold(pipeline, 1, jarvis_threshold) != 1) {
+        ESP_LOGE(tag, "WakeNet threshold rejected");
+        api->destroy(pipeline);
+        pipeline = nullptr;
+        return ESP_FAIL;
+    }
+    ESP_LOGI(tag, "wake threshold=%.2f", jarvis_threshold);
     api->print_pipeline(pipeline);
     const int chunk = api->get_feed_chunksize(pipeline);
     if (chunk <= 0 || chunk > 1600 || api->get_feed_channel_num(pipeline) != 3 ||
         api->get_samp_rate(pipeline) != 16000) return ESP_ERR_INVALID_SIZE;
+#ifndef SPEAKER_WAKE_TEST
     ESP_RETURN_ON_ERROR(start_dialogue(), tag, "dialogue");
+#else
+    ESP_LOGI(tag, "local wake test, network disabled");
+#endif
     // Keep draining AFE while TLS and resampling compete for CPU time.
     vTaskPrioritySet(nullptr, 6);
     // Keep draining DMA when AFE stalls during TLS. The queue stays empty
@@ -313,15 +325,37 @@ esp_err_t listen(i2c_master_bus_handle_t bus) {
         stop_capture();
         return ESP_ERR_NO_MEM;
     }
+#ifdef SPEAKER_WAKE_TEST
+    unsigned detections = 0, speech_starts = 0;
+    bool speaking = false;
+    int64_t clear_at = 0;
+    esp_err_t result = show(0x080008);
+#else
     static Turn turn;
     esp_err_t result = show(0x000004);
+#endif
     ESP_LOGI(tag, "ready MMR feed=%d fetch=%d", chunk, api->get_fetch_chunksize(pipeline));
     unsigned processed = 0;
     while (result == ESP_OK && !stopped.load()) {
         const auto* frame = api->fetch(pipeline);
         if (!frame || frame->ret_value != ESP_OK || !frame->data || frame->data_size <= 0) break;
         processed += frame->data_size / sizeof(int16_t);
+#ifdef SPEAKER_WAKE_TEST
+        const auto now = esp_timer_get_time();
+        if (!speaking && frame->vad_state == VAD_SPEECH)
+            ESP_LOGI(tag, "local speech=%u", ++speech_starts);
+        speaking = frame->vad_state == VAD_SPEECH;
+        if (frame->wakeup_state == WAKENET_DETECTED) {
+            ESP_LOGI(tag, "local hits=%u", ++detections);
+            clear_at = now + 350000;
+            result = show(0x001000);
+        } else if (clear_at && now >= clear_at) {
+            clear_at = 0;
+            result = show(0x080008);
+        }
+#else
         result = turn.advance(*frame);
+#endif
         if (processed >= sample_rate * 15) {
             processed -= sample_rate * 15;
             ESP_LOGI(tag, "alive drops=%u queued=%u internal=%zu psram=%zu stack=%u", capture_drops(),
@@ -331,8 +365,10 @@ esp_err_t listen(i2c_master_bus_handle_t bus) {
                      unsigned(uxTaskGetStackHighWaterMark(nullptr)));
         }
     }
+#ifndef SPEAKER_WAKE_TEST
     turn.abort_capture();
     stop_dialogue_input();
+#endif
     stopped = true;
     ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
     ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
