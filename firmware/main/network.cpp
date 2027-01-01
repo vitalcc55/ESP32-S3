@@ -35,6 +35,11 @@ void changed(void*, esp_event_base_t base, int32_t id, void*) {
 
 bool online() { return connected.load(); }
 
+void set_interactive_wifi(bool active) {
+    if (esp_wifi_set_ps(active ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM) != ESP_OK)
+        ESP_LOGW(tag, "power mode unchanged");
+}
+
 esp_err_t start_network(char (&key)[256]) {
     // tools/provision.py reserves one sector in the gap before ota_0.
     struct Settings {

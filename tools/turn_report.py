@@ -24,6 +24,10 @@ def report(path: Path) -> int:
             if stage == "wake" and turn in active:
                 print(f"#{turn} incomplete")
             row = active.setdefault(turn, {})
+            if stage in {"warm", "cold", "reconnect"}:
+                row["connection"] = stage
+            if stage in {"capture", "configured", "upload_start", "uploaded"}:
+                row[stage] = event.group(2)
             row.update(re.findall(r"(\w+)=([-.\w]+)", fields))
             if stage != "end":
                 continue
@@ -41,7 +45,13 @@ def report(path: Path) -> int:
 
             mismatch = hint in {"louder", "quieter", *map(str, range(1, 11))} and hint != action
             change = f" {number('from')}->{number('to')}" if "from" in row else ""
+            def interval(start: str, end: str) -> str:
+                a, b = number(start), number(end)
+                return str(max(0, int(b) - int(a))) if a.isdigit() and b.isdigit() else "-"
+
             print(f"#{turn} {result} asr={hint} tool={action}{change}"
+                  f" link={row.get('connection', '-')} wait_ms={interval('capture', 'configured')}"
+                  f" upload_ms={interval('upload_start', 'uploaded')}"
                   f" drops={number('dma')}/{number('queue')} first_ms={number('first_ms')}"
                   f" play_ms={number('play_ms')} stream={number('streaming')}"
                   f" gap_ms={number('max_write_gap_ms')}" + (" CHECK_INTENT" if mismatch else ""))

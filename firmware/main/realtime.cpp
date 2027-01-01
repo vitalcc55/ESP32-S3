@@ -19,6 +19,7 @@
 
 namespace diag {
 bool online();
+void set_interactive_wifi(bool active);
 esp_err_t start_network(char (&key)[256]);
 
 namespace {
@@ -92,6 +93,10 @@ R"(
 constexpr size_t input_limit = 16 * 16000, output_limit = 24 * 24000;
 constexpr size_t message_limit = 128 * 1024;
 constexpr EventBits_t created = 1, updated = 2, complete = 4, failure = 8, recorded = 16, tool = 32;
+// Capture owns wake/recorded. Replacing a failed socket must never clear them.
+constexpr EventBits_t wake = 64, responding = 128;
+constexpr EventBits_t socket_bits = created | updated | complete | failure | tool | responding;
+constexpr unsigned renew_seconds = 50 * 60;
 EventGroupHandle_t events;
 TaskHandle_t worker;
 std::atomic<Reply> state{Reply::finished};
@@ -99,6 +104,7 @@ char key[256];
 int16_t *input, *answer, *converted;
 char *message, *packet;
 size_t captured, received, used;
+int64_t wake_at;
 std::atomic_size_t available{};
 char call_id[128], action[12];
 size_t played;
@@ -110,7 +116,7 @@ const char* field(cJSON* obj, const char* name) {
 }
 
 EventBits_t reject(Fault reason) {
-    trace::fail(reason);
+    if (xEventGroupGetBits(events) & responding) trace::fail(reason);
     return failure;
 }
 
@@ -123,13 +129,18 @@ EventBits_t handle(cJSON* obj) {
     if (!strcmp(type, "session.created")) {
         std::string_view model = field(cJSON_GetObjectItemCaseSensitive(obj, "session"), "model");
         if (model != "gpt-realtime-2.1" && !model.starts_with("gpt-realtime-2.1-")) return reject(Fault::model);
-        trace::mark("model_verified");
         return created;
     }
     if (!strcmp(type, "session.updated")) {
-        trace::mark("configured");
         return updated;
     }
+    if (!strcmp(type, "error")) {
+        ESP_LOGW(tag, "API error");
+        return reject(Fault::api);
+    }
+    // An idle socket must not feed the playout buffer, change the volume,
+    // or write to another turn's diagnostics.
+    if (!(xEventGroupGetBits(events) & responding)) return 0;
     if (!strcmp(type, "conversation.item.input_audio_transcription.completed")) {
         trace::transcript(field(obj, "transcript"));
         return 0;
@@ -139,10 +150,6 @@ EventBits_t handle(cJSON* obj) {
         return 0;
     }
     if (xEventGroupGetBits(events) & complete) return 0;
-    if (!strcmp(type, "error")) {
-        ESP_LOGW(tag, "API error");
-        return reject(Fault::api);
-    }
     if (!strcmp(type, "response.output_audio.delta")) {
         const auto* data = reinterpret_cast<const unsigned char*>(field(obj, "delta"));
         auto* dest = reinterpret_cast<unsigned char*>(answer + received);
@@ -199,7 +206,7 @@ void on_event(void*, esp_event_base_t, int32_t id, void* arg) {
                 ESP_LOGW(tag, "http=%d tls=%d socket=%d", err.esp_ws_handshake_status_code,
                          int(err.esp_tls_last_esp_err), err.esp_transport_sock_errno);
             }
-            trace::fail(Fault::transport);
+            reject(Fault::transport);
         }
         xEventGroupSetBits(events, failure);
         return;
@@ -209,8 +216,7 @@ void on_event(void*, esp_event_base_t, int32_t id, void* arg) {
     if ((e.op_code != 1 && e.op_code != 0) || e.data_len < 0) return;
     if (e.op_code == 1 && e.payload_offset == 0) used = 0;
     if (size_t(e.data_len) > message_limit - used) {
-        trace::fail(Fault::protocol);
-        xEventGroupSetBits(events, failure);
+        xEventGroupSetBits(events, reject(Fault::protocol));
         return;
     }
     if (e.data_len) memcpy(message + used, e.data_ptr, e.data_len);
@@ -221,13 +227,12 @@ void on_event(void*, esp_event_base_t, int32_t id, void* arg) {
     auto bits = handle(obj);
     cJSON_Delete(obj);
     used = 0;
-    if (bits == failure) trace::fail(Fault::protocol);
     if (bits) xEventGroupSetBits(events, bits);
 }
 
 bool wait_for(EventBits_t bit, unsigned timeout) {
     const auto bits = xEventGroupWaitBits(events, bit | failure, pdFALSE, pdFALSE, pdMS_TO_TICKS(timeout));
-    if (!(bits & (bit | failure))) trace::fail(Fault::timeout);
+    if (!(bits & (bit | failure))) ESP_LOGW(tag, "setup timeout stage=%u", unsigned(bit));
     return (bits & bit) && !(bits & failure);
 }
 
@@ -235,7 +240,7 @@ bool send(esp_websocket_client_handle_t ws, const char* text) {
     const auto len = int(strlen(text));
     const bool ok = online() && !(xEventGroupGetBits(events) & failure) &&
                     esp_websocket_client_send_text(ws, text, len, pdMS_TO_TICKS(5000)) == len;
-    if (!ok) trace::fail(online() ? Fault::send : Fault::offline);
+    if (!ok) reject(online() ? Fault::send : Fault::offline);
     return ok;
 }
 
@@ -327,8 +332,8 @@ bool stream_reply(esp_websocket_client_handle_t ws) {
 }
 
 bool exchange_audio(esp_websocket_client_handle_t ws) {
-    if (!wait_for(created, 14000) || !send(ws, update) || !wait_for(updated, 8000)) return false;
-    if (!wait_for(recorded, 24000) || !captured) return false;
+    if (!(xEventGroupGetBits(events) & recorded) || !captured) return false;
+    trace::mark("upload_start");
     const auto count = convert(input, captured, 16000, 24000);
     if (count < 2400) {
         trace::fail(Fault::resample);
@@ -348,15 +353,23 @@ bool exchange_audio(esp_websocket_client_handle_t ws) {
         if (!send(ws, packet)) return false;
     }
     trace::mark("uploaded");
+    xEventGroupSetBits(events, responding);
     return send(ws, R"({"type":"input_audio_buffer.commit"})") &&
            send(ws, R"({"type":"response.create"})") && stream_reply(ws);
 }
 
-bool request() {
-    if (!online() || time(nullptr) < 1735689600) {
-        trace::fail(online() ? Fault::clock : Fault::offline);
-        return false;
-    }
+void close_session(esp_websocket_client_handle_t& ws) {
+    if (!ws) return;
+    esp_websocket_client_stop(ws);
+    esp_websocket_client_destroy(ws);
+    ws = nullptr;
+}
+
+esp_websocket_client_handle_t connect_session() {
+    if (!online() || time(nullptr) < 1735689600) return nullptr;
+    xEventGroupClearBits(events, socket_bits);
+    used = 0;
+    const auto start = esp_timer_get_time();
     char headers[300];
     snprintf(headers, sizeof(headers), "Authorization: Bearer %s\r\n", key);
     esp_websocket_client_config_t cfg{};
@@ -364,6 +377,8 @@ bool request() {
     cfg.headers = headers;
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
     cfg.disable_auto_reconnect = true;
+    cfg.ping_interval_sec = 20;
+    cfg.pingpong_timeout_sec = 10;
     cfg.network_timeout_ms = 10000;
     cfg.buffer_size = 8192;
     cfg.task_stack = 10240;
@@ -371,28 +386,78 @@ bool request() {
     cfg.task_core_id_set = true;
     cfg.task_core_id = 0;
     auto ws = esp_websocket_client_init(&cfg);
-    if (!ws) {
-        trace::fail(Fault::websocket);
-        return false;
-    }
+    if (!ws) return nullptr;
     const bool started = esp_websocket_register_events(ws, WEBSOCKET_EVENT_ANY, on_event, nullptr) == ESP_OK &&
                          esp_websocket_client_start(ws) == ESP_OK;
-    const bool success = started && exchange_audio(ws);
-    if (!started) trace::fail(Fault::websocket);
-    if (started) esp_websocket_client_stop(ws);
-    esp_websocket_client_destroy(ws);
-    return success;
+    if (!started) {
+        esp_websocket_client_destroy(ws);
+        return nullptr;
+    }
+    if (!wait_for(created, 14000) || !send(ws, update) || !wait_for(updated, 8000)) {
+        close_session(ws);
+        return nullptr;
+    }
+    ESP_LOGI(tag, "session ready setup_ms=%u", unsigned((esp_timer_get_time() - start) / 1000));
+    return ws;
+}
+
+bool healthy(esp_websocket_client_handle_t ws) {
+    return ws && online() && !(xEventGroupGetBits(events) & failure) &&
+           esp_websocket_client_is_connected(ws);
 }
 
 void run(void*) {
+    unsigned backoff = 2;
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         used = received = played = max_write_gap = 0;
         available = 0;
         call_id[0] = action[0] = 0;
-        const bool ok = request();
-        // Even a failed handshake must not race the producer of this turn.
+        if (!online() || time(nullptr) < 1735689600) {
+            if (!(xEventGroupWaitBits(events, wake, pdFALSE, pdFALSE, pdMS_TO_TICKS(500)) & wake))
+                continue;
+        }
+        auto ws = connect_session();
+        const auto ready_at = esp_timer_get_time();
+        if (ws) {
+            backoff = 2;
+            const auto bits = xEventGroupWaitBits(events, wake | failure, pdFALSE, pdFALSE,
+                                                  pdMS_TO_TICKS(renew_seconds * 1000));
+            if (!(bits & wake)) {
+                close_session(ws);
+                if (!(bits & failure)) continue;
+            }
+        }
+        if (!ws && !(xEventGroupGetBits(events) & wake)) {
+            ESP_LOGW(tag, "session retry_s=%u", backoff);
+            xEventGroupWaitBits(events, wake, pdFALSE, pdFALSE, pdMS_TO_TICKS(backoff * 1000));
+            backoff = std::min(backoff * 2, 60u);
+            if (!(xEventGroupGetBits(events) & wake)) continue;
+        }
+
+        // A ready connection contains only configuration. Exactly one
+        // captured question can use it, even when the network fails.
+        set_interactive_wifi(true);
+        trace::mark(ws && ready_at <= wake_at ? "warm" : "cold");
+        if (healthy(ws)) trace::mark("configured");
+        const auto bits = xEventGroupWaitBits(events, recorded | failure, pdFALSE, pdFALSE, portMAX_DELAY);
+        if (!(bits & recorded) || !healthy(ws)) {
+            close_session(ws);
+            if (!(bits & recorded) || captured) {
+                trace::mark("reconnect");
+                ws = connect_session();
+                if (healthy(ws)) trace::mark("configured");
+            }
+        }
         xEventGroupWaitBits(events, recorded, pdFALSE, pdTRUE, portMAX_DELAY);
+        bool ok = false;
+        if (captured) {
+            if (!online()) trace::fail(Fault::offline);
+            else if (time(nullptr) < 1735689600) trace::fail(Fault::clock);
+            else if (!healthy(ws)) trace::fail(Fault::websocket);
+            else ok = exchange_audio(ws);
+        }
+        close_session(ws);
+        set_interactive_wifi(false);
         if (!ok && captured) trace::fail(online() ? Fault::transport : Fault::offline);
         trace::finish(played, max_write_gap);
         memset(input, 0, captured * 2);
@@ -400,6 +465,7 @@ void run(void*) {
         memset(converted, 0, output_limit * 2);
         memset(packet, 0, 6600);
         memset(message, 0, message_limit + 1);
+        xEventGroupClearBits(events, recorded | wake | socket_bits);
         state = ok || !captured ? Reply::finished : Reply::failed;
     }
 }
@@ -433,9 +499,9 @@ Reply reply_state() { return state.load(); }
 void connection_lost() { xEventGroupSetBits(events, failure); }
 void prepare_turn() {
     if (!worker) return;
-    xEventGroupClearBits(events, created | updated | complete | failure | recorded | tool);
+    wake_at = esp_timer_get_time();
     state = Reply::waiting;
-    xTaskNotifyGive(worker);
+    xEventGroupSetBits(events, wake);
 }
 void submit(size_t samples) {
     if (!worker) {
@@ -446,6 +512,6 @@ void submit(size_t samples) {
         return;
     }
     captured = samples;
-    xEventGroupSetBits(events, recorded | (samples ? 0 : failure));
+    xEventGroupSetBits(events, recorded);
 }
 }
