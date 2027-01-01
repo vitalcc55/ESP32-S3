@@ -4,7 +4,7 @@
 #include <span>
 
 namespace diag {
-enum class Reply { waiting, follow_up, playing, interrupted, failed, finished };
+enum class Reply { waiting, searching, follow_up, playing, interrupted, failed, finished };
 bool interrupt_reply();
 bool session_failed();
 void stop_dialogue_input();

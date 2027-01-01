@@ -24,6 +24,8 @@ def report(path: Path) -> int:
             if stage in {"wake", "follow_up"} and turn in active:
                 print(f"#{turn} incomplete")
             row = active.setdefault(turn, {})
+            if stage in {"search_start", "search_ok", "search_failed"}:
+                row[stage] = timestamp
             if stage == "follow_up":
                 row["connection"] = "follow_up"
             if stage == "conversation_end":
@@ -71,6 +73,10 @@ def report(path: Path) -> int:
             if first == "-":
                 first = number("first_ms")
             context = f" exit={row['exit']}" if row.get("exit") in {"voice", "silence", "no_quiet_gap", "session_lost", "session_limit"} else ""
+            if "search_start" in row:
+                outcome = next((name for name in ("search_ok", "search_failed") if name in row), "end")
+                label = outcome.removeprefix("search_") if outcome != "end" else result
+                context += f" search={label} search_ms={interval('search_start', outcome)}"
             if "sync_ms" in row:
                 context += f" sync_ms={number('sync_ms')}"
             if "mute_us" in row:
