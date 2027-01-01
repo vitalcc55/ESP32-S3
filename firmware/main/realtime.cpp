@@ -63,6 +63,7 @@ constexpr size_t scratch_samples = 1024;
 constexpr size_t packet_size = 3000; // 1024 PCM16 samples in Base64 plus JSON
 constexpr size_t message_limit = 128 * 1024;
 constexpr unsigned upload_budget_ms = 30000;
+constexpr int64_t readiness_budget_us = 10000000;
 constexpr EventBits_t created = 1, updated = 2, complete = 4, failure = 8, recorded = 16, tool = 32;
 // Capture owns wake/recorded. Replacing a failed socket must never clear them.
 constexpr EventBits_t wake = 64, responding = 128;
@@ -97,6 +98,9 @@ std::mutex protocol;
 // The PA lock may enter this gate, never the reverse. No network, protocol
 // callback or buffer copies under this lock.
 std::mutex admission;
+// Protected by admission. Only a new turn resets this decision.
+enum class InitialLink { inactive, pending, admitted, expired };
+InitialLink initial_link{InitialLink::inactive};
 struct AudioItem {
     char id[128]{};
     size_t start{};
@@ -375,6 +379,58 @@ unsigned remaining_ms(int64_t deadline, unsigned limit) {
     return left > 0 ? std::min<unsigned>(left, limit) : 0;
 }
 
+// Called with admission held. An expired turn keeps discarding set across
+// socket replacement. When no wake is pending, standby setup has no turn limit.
+int64_t initial_link_deadline_locked() {
+    if ((initial_link != InitialLink::pending && initial_link != InitialLink::expired) ||
+        !(xEventGroupGetBits(events) & wake)) return 0;
+    const auto deadline = wake_at + readiness_budget_us;
+    if (initial_link == InitialLink::pending && esp_timer_get_time() >= deadline) {
+        initial_link = InitialLink::expired;
+        xEventGroupSetBits(events, discarding);
+    }
+    return deadline;
+}
+
+int64_t initial_link_deadline() {
+    std::lock_guard lock(admission);
+    return initial_link_deadline_locked();
+}
+
+bool setup_time_left() {
+    const auto deadline = initial_link_deadline();
+    return !(xEventGroupGetBits(events) & discarding) &&
+           (!deadline || esp_timer_get_time() < deadline);
+}
+
+bool admit_initial_link() {
+    std::lock_guard lock(admission);
+    initial_link_deadline_locked();
+    if (initial_link == InitialLink::expired) return false;
+    if (initial_link == InitialLink::pending) initial_link = InitialLink::admitted;
+    return true;
+}
+
+bool wait_for_setup(EventBits_t bit, unsigned timeout) {
+    const auto stage_deadline = esp_timer_get_time() + 1000LL * timeout;
+    for (;;) {
+        const auto bits = xEventGroupGetBits(events);
+        const auto turn_deadline = initial_link_deadline();
+        const auto deadline = turn_deadline ? std::min<int64_t>(stage_deadline, turn_deadline) : stage_deadline;
+        const auto left = deadline - esp_timer_get_time();
+        if (input_stop_requested || (bits & (failure | discarding))) return false;
+        if (left <= 0) break;
+        if (bits & bit) return true;
+        // A wake can arrive during an idle handshake. Recalculate once it
+        // arrives, then stop waiting on that sticky event.
+        const auto mask = bit | failure | discarding | input_stopped | ((bits & wake) ? 0 : wake);
+        const auto ticks = std::max<TickType_t>(1, pdMS_TO_TICKS((left + 999) / 1000));
+        xEventGroupWaitBits(events, mask, pdFALSE, pdFALSE, ticks);
+    }
+    ESP_LOGW(tag, "setup event timeout stage=%u", unsigned(bit));
+    return false;
+}
+
 bool send(esp_websocket_client_handle_t ws, const char* text, int64_t deadline = 0) {
     const auto timeout = remaining_ms(deadline, 5000);
     if (!timeout) {
@@ -397,7 +453,7 @@ bool configure_session(esp_websocket_client_handle_t ws) {
     auto* json = added && cJSON_AddStringToObject(session, "instructions", instructions)
                      ? cJSON_PrintUnformatted(config) : nullptr;
     cJSON_Delete(config);
-    const bool ok = json && send(ws, json);
+    const bool ok = json && send(ws, json, initial_link_deadline());
     cJSON_free(json);
     return ok;
 }
@@ -800,7 +856,7 @@ void close_session(esp_websocket_client_handle_t& ws) {
 
 esp_websocket_client_handle_t connect_session() {
     call_count = 0;
-    if (!online() || !clock_ready() || input_stop_requested) return nullptr;
+    if (!online() || !clock_ready() || input_stop_requested || !setup_time_left()) return nullptr;
     xEventGroupClearBits(events, socket_bits);
     if (input_stop_requested) return nullptr;
     used = 0;
@@ -822,15 +878,15 @@ esp_websocket_client_handle_t connect_session() {
     cfg.task_core_id = 0;
     auto ws = esp_websocket_client_init(&cfg);
     if (!ws) return nullptr;
-    const bool started = !input_stop_requested &&
+    const bool started = !input_stop_requested && setup_time_left() &&
                          esp_websocket_register_events(ws, WEBSOCKET_EVENT_ANY, on_event, nullptr) == ESP_OK &&
-                         !input_stop_requested &&
+                         !input_stop_requested && setup_time_left() &&
                          esp_websocket_client_start(ws) == ESP_OK;
     if (!started) {
         esp_websocket_client_destroy(ws);
         return nullptr;
     }
-    if (!wait_for(created, 14000) || !configure_session(ws) || !wait_for(updated, 8000)) {
+    if (!wait_for_setup(created, 14000) || !configure_session(ws) || !wait_for_setup(updated, 8000)) {
         close_session(ws);
         return nullptr;
     }
@@ -894,10 +950,11 @@ void run(void*) {
         set_wifi_power_save(false);
         trace::mark(ws && ready_at <= wake_at ? "warm" : "cold");
         if (healthy(ws)) trace::mark("configured");
-        const auto bits = xEventGroupWaitBits(events, progress | recorded | failure | input_stopped, pdFALSE, pdFALSE, portMAX_DELAY);
+        xEventGroupWaitBits(events, progress | recorded | failure | input_stopped, pdFALSE, pdFALSE, portMAX_DELAY);
         if (!input_stop_requested && !healthy(ws)) {
             close_session(ws);
-            if (!(bits & discarding) && (!(bits & recorded) || captured)) {
+            const auto bits = xEventGroupGetBits(events);
+            if (setup_time_left() && !(bits & discarding) && (!(bits & recorded) || captured)) {
                 trace::mark("reconnect");
                 ws = connect_session();
                 ready_at = esp_timer_get_time();
@@ -917,19 +974,22 @@ void run(void*) {
             set_wifi_power_save(true);
             trace::mark("kept_empty_session");
             trace::finish(0, 0);
-            xEventGroupClearBits(events, recorded | wake);
-            state = Reply::finished;
+            {
+                std::lock_guard lock(admission);
+                xEventGroupClearBits(events, recorded | wake);
+                state = Reply::finished;
+            }
             continue;
         }
         bool ok = false;
         auto next = pending;
         for (;;) {
             bool conversation_ended = false;
-            if (!(next & discarding) && (!(next & recorded) || captured)) {
+            if (!initial_link_expired() && !(next & discarding) && (!(next & recorded) || captured)) {
                 if (!online()) trace::fail(Fault::offline);
                 else if (!clock_ready()) trace::fail(Fault::clock);
                 else if (!healthy(ws)) trace::fail(Fault::websocket);
-                else ok = exchange_audio(ws, conversation_ended);
+                else if (admit_initial_link()) ok = exchange_audio(ws, conversation_ended);
             }
             const bool interrupted = state.load() == Reply::interrupted;
             if (interrupted) {
@@ -995,6 +1055,7 @@ void run(void*) {
         const auto final_bits = xEventGroupWaitBits(events, recorded | input_stopped, pdFALSE, pdFALSE, portMAX_DELAY);
         if (input_stop_requested) continue;
         if (final_bits & recorded) {
+            initial_link_expired();
             if (!ok && captured) trace::fail(online() ? Fault::transport : Fault::offline);
             trace::finish(played, max_write_gap);
         }
@@ -1003,8 +1064,11 @@ void run(void*) {
         memset(converted, 0, scratch_samples * 2);
         memset(packet, 0, packet_size);
         memset(message, 0, message_limit + 1);
-        xEventGroupClearBits(events, discarding | progress | recorded | wake | socket_bits);
-        state = ok || !captured ? Reply::finished : Reply::failed;
+        {
+            std::lock_guard lock(admission);
+            xEventGroupClearBits(events, discarding | progress | recorded | wake | socket_bits);
+            state = ok || !captured ? Reply::finished : Reply::failed;
+        }
     }
 }
 
@@ -1106,16 +1170,29 @@ void stop_dialogue() {
     release_dialogue_buffers();
 }
 bool session_failed() { return !worker || input_stop_requested || !online() || (xEventGroupGetBits(events) & failure); }
-void prepare_turn() {
+void prepare_turn(TurnOrigin origin) {
     if (!worker || input_stop_requested) return;
+    std::lock_guard lock(admission);
     published = 0;
     wake_at = esp_timer_get_time();
+    initial_link = origin == TurnOrigin::initial_wake ? InitialLink::pending : InitialLink::inactive;
     if (state.load() == Reply::interrupted) {
         xEventGroupSetBits(events, wake | handoff);
     } else {
         state = Reply::waiting;
         xEventGroupSetBits(events, wake);
     }
+}
+bool initial_link_expired() {
+    if (!worker) return false;
+    bool expired;
+    {
+        std::lock_guard lock(admission);
+        initial_link_deadline_locked();
+        expired = initial_link == InitialLink::expired;
+    }
+    if (expired) trace::fail(!online() ? Fault::offline : !clock_ready() ? Fault::clock : Fault::timeout);
+    return expired;
 }
 void publish_audio(size_t samples) {
     if (!worker || input_stop_requested) return;

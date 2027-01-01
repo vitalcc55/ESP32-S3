@@ -154,6 +154,14 @@ public:
     esp_err_t advance(const afe_fetch_result_t& frame) {
         const unsigned samples = frame.data_size / sizeof(int16_t);
         fetched += samples;
+        // Capture owns the recording prefix. Once sealed, expiry can close
+        // upload admission but must not publish recorded a second time.
+        const bool capturing = state == State::armed || state == State::recording_speech;
+        if ((capturing || state == State::capture_finished || state == State::waiting) &&
+            initial_link_expired()) {
+            if (capturing) finish_recording(saved, CaptureEnd::discard);
+            return transition(State::error, 0x100000, "failed");
+        }
         const bool speech = frame.vad_state == VAD_SPEECH;
         const bool answering = state == State::playing || state == State::waiting || state == State::capture_finished;
         if (frame.wakeup_state == WAKENET_DETECTED && (state == State::idle || answering)) {
@@ -166,7 +174,7 @@ public:
             trace::begin();
             dma_before = dma_at_wake;
             queue_before = queue_at_wake;
-            prepare_turn();
+            prepare_turn(interrupted ? TurnOrigin::continuation : TurnOrigin::initial_wake);
             separated = !speech;
             saved = 0;
             if (speech) append_audio({frame.data, samples});
@@ -280,7 +288,7 @@ public:
                 dma_before = dropped_blocks();
                 queue_before = queue_drops;
                 trace::begin(true);
-                prepare_turn();
+                prepare_turn(TurnOrigin::continuation);
                 window_open = false;
                 pending_samples = queued_samples.load() - fetched;
                 // Abort if the pipeline cannot settle, e.g. sustained speech.

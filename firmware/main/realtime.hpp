@@ -14,7 +14,11 @@ void request_dialogue_stop();
 void stop_dialogue();
 esp_err_t start_dialogue(const char* realtime_key);
 std::span<int16_t> recording();
-void prepare_turn();
+enum class TurnOrigin { initial_wake, continuation };
+void prepare_turn(TurnOrigin origin);
+// The initial wake has one deadline through successful pre-upload admission.
+// A local expiry closes upload admission even while the worker is in the SDK.
+bool initial_link_expired();
 // The prefix [0, samples) becomes immutable until the worker finishes.
 void publish_audio(size_t samples);
 void stop_upload();
